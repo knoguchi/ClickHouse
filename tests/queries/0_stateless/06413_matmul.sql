@@ -55,5 +55,20 @@ SELECT 'Distributed';
 SELECT id, matmul(features, (SELECT weights FROM model WHERE version = 1)) AS prediction FROM remote('127.0.0.{1,2}', currentDatabase(), inference_data) WHERE id < 2 ORDER BY id;
 SELECT DISTINCT matmul([1, 2]::Tensor(Float32, [2]), [[1.1], [2.7]]::Tensor(Float32, [2, 1]))::Array(Float32) FROM remote('127.0.0.{2,3}', system.one);
 
+SELECT 'JOIN, without copying the repeated tensors and with it';
+CREATE TABLE layers (layer UInt8, w Tensor(Float32, [2, 2])) ENGINE = MergeTree ORDER BY layer;
+INSERT INTO layers VALUES (1, [[1, 0], [0, 1]]), (2, [[0, 1], [1, 0]]), (3, [[1, 1], [1, 1]]);
+CREATE TABLE tokens (t UInt8, layer UInt8, x Tensor(Float32, [2])) ENGINE = MergeTree ORDER BY t;
+INSERT INTO tokens VALUES (0, 1, [1, 2]), (1, 2, [3, 4]), (2, 1, [5, 6]), (3, 3, [7, 8]), (4, 1, [9, 10]), (5, 2, [11, 12]), (6, 4, [13, 14]);
+SELECT t, matmul(x, w) FROM layers INNER JOIN tokens ON layers.layer = tokens.layer ORDER BY t SETTINGS enable_lazy_columns_replication = 1;
+SELECT t, matmul(x, w) FROM layers INNER JOIN tokens ON layers.layer = tokens.layer ORDER BY t SETTINGS enable_lazy_columns_replication = 0;
+SELECT t, matmul(x, w) FROM tokens INNER JOIN layers ON layers.layer = tokens.layer ORDER BY t;
+SELECT t, matmul(x, w) FROM layers RIGHT JOIN tokens ON layers.layer = tokens.layer ORDER BY t SETTINGS join_use_nulls = 1;
+-- Both arguments are repeated by the same rows, and one of them is constant.
+SELECT t, matmul(w, w), matmul([1, 2]::Tensor(Float32, [2]), w) FROM layers INNER JOIN tokens ON layers.layer = tokens.layer ORDER BY t;
+SELECT n, matmul(x, w) FROM (SELECT x, w, arrayJoin([1, 2]) AS n FROM tokens INNER JOIN layers ON layers.layer = tokens.layer WHERE t < 2) ORDER BY n, x::String;
+DROP TABLE layers;
+DROP TABLE tokens;
+
 DROP TABLE inference_data;
 DROP TABLE model;

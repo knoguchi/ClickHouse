@@ -58,7 +58,7 @@ bool containsFloat(const DataTypePtr & type)
     if (const auto * tuple = typeid_cast<const DataTypeTuple *>(type.get()))
         return std::ranges::any_of(
             tuple->getElements(), [](const DataTypePtr & element) { return containsFloat(removeLowCardinalityAndNullable(element)); });
-    return isFloat(type);
+    return isFloat(type) || isTensor(type);
 }
 
 std::optional<NullMapView> tryGetNullMap(const IColumn & column)
@@ -197,9 +197,10 @@ StatisticsBasic::StatisticsBasic(const SingleStatisticsDescription & description
     /// value that `build` counts via `IColumn::isDefaultAt`.
     auto default_col = data_type->createColumn();
     default_col->insertDefault();
-    column_default_field = (*default_col)[0];
-
-    is_nullable = isNullableOrLowCardinalityNullable(data_type_) || column_default_field.isNull();
+    is_nullable = isNullableOrLowCardinalityNullable(data_type_) || default_col->isNullAt(0);
+    /// `estimateEqual` does not use the default of these types, and for a `Tensor` the `Field` has every element.
+    if (!containsFloat(data_type))
+        column_default_field = (*default_col)[0];
 
     if (canStatisticsTrackSum(data_type_))
         sum = std::make_unique<Sum>(getSumFunction(data_type));

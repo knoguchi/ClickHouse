@@ -443,6 +443,8 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
 
     const auto * scalar_type_name = scalar_block.safeGetByPosition(0).type->getFamilyName();
     static const std::set<std::string_view> useless_literal_types = {"Array", "Tuple", "AggregateFunction", "Function", "Set", "LowCardinality"};
+    /// A `Tensor` can hold millions of elements, and a literal has a separate `Field` for each of them.
+    const bool is_useless_literal = useless_literal_types.contains(scalar_type_name) || isTensor(removeNullable(scalar_type));
     auto * nearest_query_scope = scope.getNearestQueryScope();
 
     /// Always convert to literals when there is no query context, or when resolving a
@@ -451,7 +453,7 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
     /// The EXISTS caller also requires a ConstantNode. In type-only analysis its sample value is
     /// only a placeholder; `early_short_circuit_type_inference_failed` prevents folding from it.
     if (execute_for_exists || !context->getSettingsRef()[Setting::enable_scalar_subquery_optimization]
-        || !useless_literal_types.contains(scalar_type_name) || !context->hasQueryContext()
+        || !is_useless_literal || !context->hasQueryContext()
         || !nearest_query_scope || parameterized_view_arguments_in_resolve_process)
     {
         ConstantValue constant_value{ ConstantValue::wrapToColumnConst(scalar_column_with_type.column), scalar_type };

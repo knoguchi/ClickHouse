@@ -3,6 +3,7 @@
 #if USE_TENSOR_ENGINE
 
 #include <Columns/ColumnConst.h>
+#include <Columns/ColumnReplicated.h>
 #include <Columns/ColumnTensor.h>
 #include <DataTypes/DataTypeTensor.h>
 #include <Functions/FunctionFactory.h>
@@ -44,6 +45,8 @@ public:
     String getName() const override { return name; }
     size_t getNumberOfArguments() const override { return 2; }
     bool useDefaultImplementationForConstants() const override { return true; }
+    /// A matrix that `JOIN` repeats for many rows is multiplied by all of them at once, without copying it for every row.
+    bool useDefaultImplementationForReplicatedColumns() const override { return false; }
     bool isSuitableForShortCircuitArgumentsExecution(const DataTypesWithConstInfo & /*arguments*/) const override { return true; }
 
     DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
@@ -73,10 +76,10 @@ public:
         if (input_rows_count == 0)
             return result;
 
-        const te_batch lhs = makeBatch(*arguments[0].column, input_rows_count);
-        const te_batch rhs = makeBatch(*arguments[1].column, input_rows_count);
+        const Argument lhs(*arguments[0].column);
+        const Argument rhs(*arguments[1].column);
 
-        const auto resolved = resolve(getLayout(*arguments[0].column), getLayout(*arguments[1].column), input_rows_count);
+        const auto resolved = resolve(*lhs.tensors->getLayout(), *rhs.tensors->getLayout(), input_rows_count);
         if (resolved.byte_len / input_rows_count != result_layout->value_bytes)
             throw Exception(
                 ErrorCodes::LOGICAL_ERROR, "Unexpected size of the result of function {}: {} bytes for {} rows of {}",
@@ -85,9 +88,21 @@ public:
         auto & chars = result->getData().getChars();
         chars.resize(resolved.byte_len);
 
-        const te_batch_output output{makeDescriptor(*result_layout), chars.data(), resolved.byte_len, input_rows_count};
-        te_error error;
-        checkError(te_matmul(&lhs, &rhs, &output, &error), error);
+        /// Within a range, each replicated argument is the same tensor, so it is passed as a constant.
+        for (size_t begin = 0; begin < input_rows_count;)
+        {
+            const size_t end = std::min(lhs.findRangeEnd(begin, input_rows_count), rhs.findRangeEnd(begin, input_rows_count));
+            const te_batch lhs_batch = lhs.makeBatch(begin, end);
+            const te_batch rhs_batch = rhs.makeBatch(begin, end);
+            const te_batch_output output{
+                .descriptor = makeDescriptor(*result_layout),
+                .data = chars.data() + begin * result_layout->value_bytes,
+                .byte_len = (end - begin) * result_layout->value_bytes,
+                .rows = end - begin};
+            te_error error;
+            checkError(te_matmul(&lhs_batch, &rhs_batch, &output, &error), error);
+            begin = end;
+        }
         return result;
     }
 
@@ -100,25 +115,59 @@ private:
             .shape = layout.shape.data()};
     }
 
-    static const TensorLayout & getLayout(const IColumn & column)
+    /// The tensors of an argument. The batches refer to the data of the column.
+    struct Argument
     {
-        const auto * column_const = checkAndGetColumn<ColumnConst>(&column);
-        return *assert_cast<const ColumnTensor &>(column_const ? column_const->getDataColumn() : column).getLayout();
-    }
+        const ColumnTensor * tensors;
+        bool is_constant = false;
+        /// If not null, the row `i` is the tensor number `indexes->getIndexAt(i)`.
+        const ColumnIndex * indexes = nullptr;
 
-    /// The batch refers to the data of the column. A constant is passed as one tensor and is not repeated for every row.
-    static te_batch makeBatch(const IColumn & column, size_t rows)
-    {
-        const auto * column_const = checkAndGetColumn<ColumnConst>(&column);
-        const auto & tensors = assert_cast<const ColumnTensor &>(column_const ? column_const->getDataColumn() : column);
-        const auto data = tensors.getData().getRawData();
-        return {
-            .descriptor = makeDescriptor(*tensors.getLayout()),
-            .data = data.data(),
-            .byte_len = data.size(),
-            .rows = rows,
-            .is_constant = column_const != nullptr};
-    }
+        explicit Argument(const IColumn & column)
+        {
+            const IColumn * nested = &column;
+            if (const auto * column_const = checkAndGetColumn<ColumnConst>(&column))
+            {
+                nested = &column_const->getDataColumn();
+                is_constant = true;
+            }
+            else if (const auto * column_replicated = typeid_cast<const ColumnReplicated *>(&column))
+            {
+                nested = column_replicated->getNestedColumn().get();
+                indexes = &column_replicated->getIndexes();
+            }
+            tensors = &assert_cast<const ColumnTensor &>(*nested);
+        }
+
+        /// The end of the range of rows starting from `begin` that can be one batch.
+        size_t findRangeEnd(size_t begin, size_t rows) const
+        {
+            if (!indexes)
+                return rows;
+            const size_t index = indexes->getIndexAt(begin);
+            size_t end = begin + 1;
+            while (end < rows && indexes->getIndexAt(end) == index)
+                ++end;
+            return end;
+        }
+
+        te_batch makeBatch(size_t begin, size_t end) const
+        {
+            const bool is_one_tensor = is_constant || indexes;
+            const size_t value_bytes = tensors->getLayout()->value_bytes;
+            size_t first = 0;
+            if (indexes)
+                first = indexes->getIndexAt(begin);
+            else if (!is_constant)
+                first = begin;
+            return {
+                .descriptor = makeDescriptor(*tensors->getLayout()),
+                .data = tensors->getData().getRawData().data() + first * value_bytes,
+                .byte_len = (is_one_tensor ? 1 : end - begin) * value_bytes,
+                .rows = end - begin,
+                .is_constant = is_one_tensor};
+        }
+    };
 
     static te_matmul_result resolve(const TensorLayout & lhs, const TensorLayout & rhs, size_t rows)
     {
