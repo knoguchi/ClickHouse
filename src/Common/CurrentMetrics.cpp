@@ -432,6 +432,8 @@
     M(HiveFilesCacheFiles, "Number of cached files in the hive cache") \
     M(HiveMetadataFilesCacheBytes, "Size of the hive metadata cache in bytes") \
     M(HiveMetadataFilesCacheFiles, "Number of cached files in the hive metadata cache") \
+    M(TensorWeightCacheBytes, "Size of the cache of the weights of `tensor_run` in bytes") \
+    M(TensorWeightCacheEntries, "Number of tables in the cache of the weights of `tensor_run`") \
     M(VectorSimilarityIndexCacheBytes, "Size of the vector similarity index cache in bytes") \
     M(VectorSimilarityIndexCacheCells, "Number of entries in the vector similarity index cache") \
     M(TextIndexTokensCacheBytes, "Size of the text index tokens cache in bytes") \

@@ -9,7 +9,6 @@ SELECT 'The type';
 SELECT [1, 2]::Tensor(Float32, [2]) AS x, toTypeName(x);
 SELECT [[1, 2, 3], [4, 5, 6]]::Tensor(Float64, [2, 3]) AS x, toTypeName(x);
 SELECT [[[1], [2]]]::Tensor(Float32, [1, 2, 1]) AS x, toTypeName(x);
-SELECT CAST([1, 2] AS Tensor(Float32)); -- { serverError NOT_IMPLEMENTED }
 SELECT CAST([1, 2] AS Tensor); -- { serverError NUMBER_OF_ARGUMENTS_DOESNT_MATCH }
 SELECT CAST([1, 2] AS Tensor(Int32, [2])); -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
 SELECT CAST([1, 2], 'Tensor(Float32, [])'); -- { serverError SYNTAX_ERROR }
@@ -101,3 +100,27 @@ DROP TABLE tensors;
 SELECT 'Query parameters';
 SET param_t = '[1,2]';
 SELECT {t:Tensor(Float32, [2])} AS x, toTypeName(x);
+
+SELECT 'Mutations';
+DROP TABLE IF EXISTS tensor_mutations;
+CREATE TABLE tensor_mutations (id UInt8, x Tensor(Float32, [2])) ENGINE = MergeTree ORDER BY id;
+INSERT INTO tensor_mutations VALUES (1, [1, 2]), (2, [3, 4]);
+ALTER TABLE tensor_mutations UPDATE x = [5, 6]::Tensor(Float32, [2]) WHERE id = 2 SETTINGS mutations_sync = 2;
+SELECT * FROM tensor_mutations ORDER BY id;
+ALTER TABLE tensor_mutations UPDATE x = [5, 6]::Tensor(Float32, [2]) WHERE id = 2 SETTINGS allow_experimental_tensor_type = 0; -- { serverError ILLEGAL_COLUMN }
+DROP TABLE tensor_mutations;
+
+SELECT 'Tensors of any shape';
+SELECT ([2, 3], [1, 2, 3, 4, 5, 6])::Tensor(Float32) AS x, toTypeName(x), x.shape, x.data;
+SELECT '([2],[1,2])'::Tensor(UInt32) AS x, toTypeName(x);
+SELECT ([], [1])::Tensor(Float64) AS x, ([0, 3], [])::Tensor(Float32) AS y;
+DROP TABLE IF EXISTS tensors_of_any_shape;
+CREATE TABLE tensors_of_any_shape (id UInt8, x Tensor(Float32)) ENGINE = MergeTree ORDER BY id;
+INSERT INTO tensors_of_any_shape VALUES (1, ([2], [1, 2])), (2, ([1, 1], [3])), (3, ([0], []));
+INSERT INTO tensors_of_any_shape (id) VALUES (4);
+SELECT *, toTypeName(x) FROM tensors_of_any_shape ORDER BY id;
+SELECT id FROM tensors_of_any_shape WHERE x.shape = [1, 1];
+DROP TABLE tensors_of_any_shape;
+SELECT CAST(([1], [1]) AS Tensor(String)); -- { serverError BAD_ARGUMENTS }
+SELECT CAST(([1], [1]) AS Tensor(Float32)) SETTINGS allow_experimental_tensor_type = 0; -- { serverError ILLEGAL_COLUMN }
+CREATE TABLE tensors_of_any_shape (x Array(Tensor(Float32))) ENGINE = Memory SETTINGS allow_experimental_tensor_type = 0; -- { serverError ILLEGAL_COLUMN }

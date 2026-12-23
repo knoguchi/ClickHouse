@@ -5,6 +5,7 @@
 #include <DataTypes/DataTypeFixedString.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypeNullable.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <DataTypes/DataTypeVariant.h>
 #include <DataTypes/DataTypeCustom.h>
 #include <DataTypes/DataTypeObject.h>
@@ -204,7 +205,8 @@ void validateDataType(const DataTypePtr & type_to_check, const DataTypeValidatio
             }
         }
 
-        if (!settings.allow_experimental_tensor_type && isTensor(data_type))
+        if (!settings.allow_experimental_tensor_type
+            && (isTensor(data_type) || typeid_cast<const DataTypeDynamicTensorName *>(data_type.getCustomName())))
             throw Exception(
                 ErrorCodes::ILLEGAL_COLUMN,
                 "Cannot create column with type '{}' because experimental Tensor type is not allowed. "

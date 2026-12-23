@@ -148,6 +148,7 @@ namespace GPU
 class GPUDevice;
 }
 #endif
+class TensorWeightCache;
 class VectorSimilarityIndexCache;
 class TextIndexTokensCache;
 class TextIndexHeaderCache;
@@ -1943,6 +1944,11 @@ public:
     void updateIndexMarkCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size);
     std::shared_ptr<MarkCache> getIndexMarkCache() const;
     void clearIndexMarkCache() const;
+
+    void setTensorWeightCache(size_t max_size_in_bytes);
+    void updateTensorWeightCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size);
+    /// Null if the cache has not been created, as on the client side.
+    std::shared_ptr<TensorWeightCache> getTensorWeightCache() const;
 
     void setVectorSimilarityIndexCache(const String & cache_policy, size_t max_size_in_bytes, size_t max_entries, double size_ratio);
     void updateVectorSimilarityIndexCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size);

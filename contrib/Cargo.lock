@@ -4959,6 +4959,8 @@ version = "0.1.0"
 dependencies = [
  "tensor-backend-cpu",
  "tensor-core",
+ "tensor-ir",
+ "tensor-runtime",
 ]
 
 [[package]]
@@ -4971,6 +4973,22 @@ dependencies = [
 [[package]]
 name = "tensor-core"
 version = "0.1.0"
+
+[[package]]
+name = "tensor-ir"
+version = "0.1.0"
+dependencies = [
+ "tensor-core",
+]
+
+[[package]]
+name = "tensor-runtime"
+version = "0.1.0"
+dependencies = [
+ "tensor-backend-cpu",
+ "tensor-core",
+ "tensor-ir",
+]
 
 [[package]]
 name = "termcolor"

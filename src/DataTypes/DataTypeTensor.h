@@ -1,7 +1,10 @@
 #pragma once
 
 #include <Columns/TensorLayout.h>
+#include <DataTypes/DataTypeCustom.h>
 #include <DataTypes/IDataType.h>
+
+#include <optional>
 
 
 namespace DB
@@ -50,5 +53,21 @@ public:
 
     SerializationPtr doGetSerialization(const SerializationInfoSettings & settings) const override;
 };
+
+/** `Tensor(T)` without a shape: every value has its own one, which may have dimensions of size 0.
+  * It is a name for `Tuple(shape Array(UInt64), data Array(T))`, where `data` is row-major.
+  * That `data` matches `shape` is checked by the functions that use the value.
+  */
+class DataTypeDynamicTensorName : public DataTypeCustomFixedName
+{
+public:
+    using DataTypeCustomFixedName::DataTypeCustomFixedName;
+};
+
+/// Throws if the element type is not `Float32`, `Float64`, or `UInt32`.
+DataTypePtr createDynamicTensorType(TypeIndex element_type);
+
+/// Returns nothing if the type is not a tensor without a shape. It may have lost its name, for example, as a part of a `Tuple`.
+std::optional<TypeIndex> tryGetElementTypeOfDynamicTensor(const IDataType & type);
 
 }

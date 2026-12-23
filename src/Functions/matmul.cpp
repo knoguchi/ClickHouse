@@ -1,4 +1,4 @@
-#include "config.h"
+#include <Functions/TensorEngine.h>
 
 #if USE_TENSOR_ENGINE
 
@@ -10,18 +10,14 @@
 #include <Functions/IFunction.h>
 #include <Common/assert_cast.h>
 
-#include <tensor_engine.h>
-
 
 namespace DB
 {
 
 namespace ErrorCodes
 {
-    extern const int CANNOT_ALLOCATE_MEMORY;
     extern const int ILLEGAL_TYPE_OF_ARGUMENT;
     extern const int LOGICAL_ERROR;
-    extern const int TOO_LARGE_ARRAY_SIZE;
 }
 
 namespace
@@ -36,9 +32,7 @@ public:
 
     static FunctionPtr create(ContextPtr)
     {
-        if (te_abi_version() != TE_ABI_VERSION)
-            throw Exception(
-                ErrorCodes::LOGICAL_ERROR, "Unexpected version of the ABI of Tensor Engine: {}, expected {}", te_abi_version(), TE_ABI_VERSION);
+        TensorEngine::checkVersion();
         return std::make_shared<FunctionMatmul>();
     }
 
@@ -55,7 +49,7 @@ public:
             if (!isTensor(arguments[i]))
                 throw Exception(
                     ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
-                    "Illegal type {} of argument {} of function {}, expected Tensor",
+                    "Illegal type {} of argument {} of function {}, expected Tensor with a shape",
                     arguments[i]->getName(), i + 1, name);
 
         const auto & lhs = assert_cast<const DataTypeTensor &>(*arguments[0]);
@@ -64,7 +58,7 @@ public:
         /// Without rows, it only checks the types.
         const auto result = resolve(*lhs.getLayout(), *rhs.getLayout(), 0);
         return make_intrusive<DataTypeTensor>(std::make_shared<const TensorLayout>(
-            result.dtype == TE_FLOAT32 ? TypeIndex::Float32 : TypeIndex::Float64,
+            TensorEngine::getElementType(result.dtype),
             VectorWithMemoryTracking<UInt64>(result.shape, result.shape + result.rank)));
     }
 
@@ -95,7 +89,7 @@ public:
             const te_batch lhs_batch = lhs.makeBatch(begin, end);
             const te_batch rhs_batch = rhs.makeBatch(begin, end);
             const te_batch_output output{
-                .descriptor = makeDescriptor(*result_layout),
+                .descriptor = TensorEngine::makeDescriptor(*result_layout),
                 .data = chars.data() + begin * result_layout->value_bytes,
                 .byte_len = (end - begin) * result_layout->value_bytes,
                 .rows = end - begin};
@@ -107,14 +101,6 @@ public:
     }
 
 private:
-    static te_descriptor makeDescriptor(const TensorLayout & layout)
-    {
-        return {
-            .dtype = layout.element_type == TypeIndex::Float32 ? static_cast<uint32_t>(TE_FLOAT32) : static_cast<uint32_t>(TE_FLOAT64),
-            .rank = static_cast<uint32_t>(layout.getRank()),
-            .shape = layout.shape.data()};
-    }
-
     /// The tensors of an argument. The batches refer to the data of the column.
     struct Argument
     {
@@ -161,7 +147,7 @@ private:
             else if (!is_constant)
                 first = begin;
             return {
-                .descriptor = makeDescriptor(*tensors->getLayout()),
+                .descriptor = TensorEngine::makeDescriptor(*tensors->getLayout()),
                 .data = tensors->getData().getRawData().data() + first * value_bytes,
                 .byte_len = (is_one_tensor ? 1 : end - begin) * value_bytes,
                 .rows = end - begin,
@@ -171,8 +157,8 @@ private:
 
     static te_matmul_result resolve(const TensorLayout & lhs, const TensorLayout & rhs, size_t rows)
     {
-        const te_descriptor lhs_descriptor = makeDescriptor(lhs);
-        const te_descriptor rhs_descriptor = makeDescriptor(rhs);
+        const te_descriptor lhs_descriptor = TensorEngine::makeDescriptor(lhs);
+        const te_descriptor rhs_descriptor = TensorEngine::makeDescriptor(rhs);
         te_matmul_result result;
         te_error error;
         checkError(te_matmul_resolve(&lhs_descriptor, &rhs_descriptor, rows, &result, &error), error);
@@ -181,28 +167,7 @@ private:
 
     static void checkError(int32_t code, const te_error & error)
     {
-        if (code == TE_OK)
-            return;
-
-        int error_code = ErrorCodes::LOGICAL_ERROR;
-        switch (code)
-        {
-            case TE_UNSUPPORTED_DTYPE:
-            case TE_DTYPE_MISMATCH:
-            case TE_UNSUPPORTED_RANK:
-            case TE_SHAPE_MISMATCH:
-                error_code = ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT;
-                break;
-            case TE_SIZE_OVERFLOW:
-                error_code = ErrorCodes::TOO_LARGE_ARRAY_SIZE;
-                break;
-            case TE_RESOURCE_EXHAUSTED:
-                error_code = ErrorCodes::CANNOT_ALLOCATE_MEMORY;
-                break;
-            default:
-                break;
-        }
-        throw Exception(error_code, "Cannot execute function {}: {}", name, std::string_view(error.message));
+        TensorEngine::checkError(code, error, name, ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
     }
 };
 

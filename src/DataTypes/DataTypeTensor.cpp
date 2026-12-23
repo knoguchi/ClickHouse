@@ -3,6 +3,7 @@
 #include <Columns/ColumnTensor.h>
 #include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeFactory.h>
+#include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/Serializations/SerializationTensor.h>
 #include <Parsers/ASTLiteral.h>
@@ -14,7 +15,7 @@ namespace DB
 
 namespace ErrorCodes
 {
-    extern const int NOT_IMPLEMENTED;
+    extern const int BAD_ARGUMENTS;
     extern const int NUMBER_OF_ARGUMENTS_DOESNT_MATCH;
     extern const int UNEXPECTED_AST_STRUCTURE;
 }
@@ -68,20 +69,65 @@ SerializationPtr DataTypeTensor::doGetSerialization(const SerializationInfoSetti
     return SerializationTensor::create(layout, arrays_type);
 }
 
-static DataTypePtr create(const ASTPtr & arguments)
+/// The structure of `Tensor(T)` without a shape.
+static DataTypePtr createShapeAndDataType(TypeIndex element_type)
+{
+    DataTypePtr element;
+    switch (element_type)
+    {
+        case TypeIndex::Float32: element = make_intrusive<DataTypeFloat32>(); break;
+        case TypeIndex::Float64: element = make_intrusive<DataTypeFloat64>(); break;
+        case TypeIndex::UInt32: element = make_intrusive<DataTypeUInt32>(); break;
+        default:
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS, "The elements of Tensor data type without a shape must be Float32, Float64, or UInt32. Got: {}", element_type);
+    }
+
+    return make_intrusive<DataTypeTuple>(
+        DataTypes{make_intrusive<DataTypeArray>(make_intrusive<DataTypeUInt64>()), make_intrusive<DataTypeArray>(element)},
+        Strings{"shape", "data"});
+}
+
+static DataTypeCustomDescPtr createDynamicTensorDesc(TypeIndex element_type)
+{
+    return std::make_unique<DataTypeCustomDesc>(std::make_unique<DataTypeDynamicTensorName>(fmt::format("Tensor({})", element_type)));
+}
+
+DataTypePtr createDynamicTensorType(TypeIndex element_type)
+{
+    auto type = createShapeAndDataType(element_type);
+    type->setCustomization(createDynamicTensorDesc(element_type));
+    return type;
+}
+
+std::optional<TypeIndex> tryGetElementTypeOfDynamicTensor(const IDataType & type)
+{
+    const auto * tuple = typeid_cast<const DataTypeTuple *>(&type);
+    if (!tuple || tuple->getElements().size() != 2)
+        return {};
+
+    const auto * shape = typeid_cast<const DataTypeArray *>(tuple->getElement(0).get());
+    const auto * data = typeid_cast<const DataTypeArray *>(tuple->getElement(1).get());
+    if (!shape || !data || shape->getNestedType()->getTypeId() != TypeIndex::UInt64)
+        return {};
+
+    const auto element_type = data->getNestedType()->getTypeId();
+    if (element_type != TypeIndex::Float32 && element_type != TypeIndex::Float64 && element_type != TypeIndex::UInt32)
+        return {};
+    return element_type;
+}
+
+static std::pair<DataTypePtr, DataTypeCustomDescPtr> create(const ASTPtr & arguments)
 {
     if (!arguments || arguments->children.empty() || arguments->children.size() > 2)
         throw Exception(
             ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
-            "Tensor data type must have two arguments: the type of the elements and the shape, for example, Tensor(Float32, [768])");
+            "Tensor data type must have one or two arguments: the type of the elements and, optionally, the shape, for example, Tensor(Float32, [768])");
 
     const DataTypePtr element_type = DataTypeFactory::instance().get(arguments->children[0]);
 
     if (arguments->children.size() == 1)
-        throw Exception(
-            ErrorCodes::NOT_IMPLEMENTED,
-            "Tensor data type without a shape is not supported. Specify the shape, for example, Tensor({}, [768])",
-            element_type->getName());
+        return {createShapeAndDataType(element_type->getTypeId()), createDynamicTensorDesc(element_type->getTypeId())};
 
     const auto * literal = arguments->children[1]->as<ASTLiteral>();
     if (!literal || literal->value.getType() != Field::Types::Array)
@@ -101,12 +147,14 @@ static DataTypePtr create(const ASTPtr & arguments)
         shape.push_back(dimension.safeGet<UInt64>());
     }
 
-    return make_intrusive<DataTypeTensor>(std::make_shared<const TensorLayout>(element_type->getTypeId(), std::move(shape)));
+    return {
+        make_intrusive<DataTypeTensor>(std::make_shared<const TensorLayout>(element_type->getTypeId(), std::move(shape))),
+        std::make_unique<DataTypeCustomDesc>(nullptr)};
 }
 
 void registerDataTypeTensor(DataTypeFactory & factory)
 {
-    factory.registerDataType("Tensor", create, DataTypeFactory::Case::Sensitive, Documentation{
+    factory.registerDataTypeCustom("Tensor", create, DataTypeFactory::Case::Sensitive, Documentation{
             .description = R"DOCS_MD(
 The `Tensor` data type stores a dense vector, matrix, or array of a higher rank, whose element type and shape are a part of the type. It is intended for numeric computations, such as the inference of machine learning models, inside of queries.
 
@@ -159,13 +207,35 @@ ORDER BY id;
 └────┴────────────┘
 ```
 
+## Tensors of any shape {#tensors-of-any-shape}
+
+`Tensor(element_type)` without a shape stores tensors whose shapes differ from value to value. The type of the elements can also be `UInt32`, and the dimensions can be 0.
+
+It is a [Tuple](/reference/data-types/tuple) of the shape and the elements in the row-major order: `Tuple(shape Array(UInt64), data Array(element_type))`. A value is written and read as such a tuple:
+
+```sql
+SELECT ([2, 3], [1, 2, 3, 4, 5, 6])::Tensor(Float32) AS x, x.shape, x.data;
+```
+
+```text
+┌─x─────────────────────┬─x.shape─┬─x.data────────┐
+│ ([2,3],[1,2,3,4,5,6]) │ [2,3]   │ [1,2,3,4,5,6] │
+└───────────────────────┴─────────┴───────────────┘
+```
+
+That the number of the elements matches the shape is checked when the value is used in a computation.
+
+The function `tensor_run` computes a whole model with such tensors. `matmul` accepts only tensors with a shape in the type.
+
 ## Limitations {#limitations}
+
+The limitations are for tensors with a shape in the type.
 
 * A value takes at most 256 MiB and has at most 32 dimensions.
 * Tensors cannot be compared, so they cannot be used in `ORDER BY` or a table key. Cast them to `Array` for that.
 * A `Tensor` cannot be cast to a `Tensor` of another element type or shape.
 )DOCS_MD",
-            .syntax = "Tensor(element_type, shape)",
+            .syntax = "Tensor(element_type[, shape])",
             .introduced_in = {27, 1},
         });
 }

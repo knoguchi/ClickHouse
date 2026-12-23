@@ -59,7 +59,29 @@ ORDER BY id;
 └────┴────────────┘
 ```
 
+## Tensors of any shape {#tensors-of-any-shape}
+
+`Tensor(element_type)` without a shape stores tensors whose shapes differ from value to value. The type of the elements can also be `UInt32`, and the dimensions can be 0.
+
+It is a [Tuple](/reference/data-types/tuple) of the shape and the elements in the row-major order: `Tuple(shape Array(UInt64), data Array(element_type))`. A value is written and read as such a tuple:
+
+```sql
+SELECT ([2, 3], [1, 2, 3, 4, 5, 6])::Tensor(Float32) AS x, x.shape, x.data;
+```
+
+```text
+┌─x─────────────────────┬─x.shape─┬─x.data────────┐
+│ ([2,3],[1,2,3,4,5,6]) │ [2,3]   │ [1,2,3,4,5,6] │
+└───────────────────────┴─────────┴───────────────┘
+```
+
+That the number of the elements matches the shape is checked when the value is used in a computation.
+
+The function `tensor_run` computes a whole model with such tensors. `matmul` accepts only tensors with a shape in the type.
+
 ## Limitations {#limitations}
+
+The limitations are for tensors with a shape in the type.
 
 * A value takes at most 256 MiB and has at most 32 dimensions.
 * Tensors cannot be compared, so they cannot be used in `ORDER BY` or a table key. Cast them to `Array` for that.
