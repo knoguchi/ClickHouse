@@ -493,6 +493,7 @@ bool isDynamic(TYPE data_type) { return WhichDataType(data_type).isDynamic(); } 
 bool isObject(TYPE data_type) { return WhichDataType(data_type).isObject(); } \
 bool isNothing(TYPE data_type) { return WhichDataType(data_type).isNothing(); } \
 bool isQBit(TYPE data_type) { return WhichDataType(data_type).isQBit(); } \
+bool isTensor(TYPE data_type) { return WhichDataType(data_type).isTensor(); } \
 \
 bool isColumnedAsNumber(TYPE data_type) \
 { \

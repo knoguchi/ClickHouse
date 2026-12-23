@@ -110,6 +110,8 @@
 "\x36"
 # QBit(T, N, stride)
 "\x37"
+# Tensor(T, [d1, ...])
+"\x3B"
 
 # VarUInt encodings for small counts (1-byte encoding for values 0-127)
 # count = 0

@@ -2069,7 +2069,7 @@ the same settings.
 Generate table engine supports only `SELECT` queries.
 
 It supports all [DataTypes](/reference/data-types/index) that can be stored in a table,
-except `AggregateFunction`, `Interval`, `Nothing` and `QBit`.
+except `AggregateFunction`, `Interval`, `Nothing`, `QBit` and `Tensor`.
 
 ## Example {#example}
 

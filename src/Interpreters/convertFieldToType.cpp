@@ -26,6 +26,7 @@
 #include <DataTypes/DataTypeDynamic.h>
 #include <DataTypes/DataTypeFactory.h>
 #include <DataTypes/DataTypeQBit.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <DataTypes/Serializations/SerializationNullable.h>
 #include <DataTypes/Serializations/SerializationQBit.h>
 
@@ -1674,6 +1675,19 @@ Field convertFieldToTypeImpl(const Field & src, const IDataType & type, const ID
             }
 
             return have_unconvertible_element ? Field(Null()) : Field(res);
+        }
+    }
+    else if (const auto * type_tensor = typeid_cast<const DataTypeTensor *>(&type))
+    {
+        if (src.getType() == Field::Types::Array)
+        {
+            Field res = convertFieldToType(src, *type_tensor->getArraysType(), nullptr, format_settings, strict, convert_inexact_floats);
+            if (res.isNull())
+                return res;
+
+            if (!type.createColumn()->tryInsert(res))
+                throw Exception(ErrorCodes::TYPE_MISMATCH, "The shape of the array does not match {}", type.getName());
+            return res;
         }
     }
     else if (const DataTypeQBit * type_qbit = typeid_cast<const DataTypeQBit *>(&type))

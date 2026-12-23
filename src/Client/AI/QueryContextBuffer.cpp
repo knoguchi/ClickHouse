@@ -7,6 +7,7 @@
 #include <Columns/ColumnMap.h>
 #include <Columns/ColumnObject.h>
 #include <Columns/ColumnQBit.h>
+#include <Columns/ColumnTensor.h>
 #include <Columns/IColumn.h>
 #include <DataTypes/DataTypeAggregateFunction.h>
 #include <DataTypes/IDataType.h>
@@ -119,7 +120,8 @@ std::vector<ColumnSampling> columnsSampling(const Block & block)
         ///
         /// The text of a `QBit` is the vector reconstructed whole from its bit planes into
         /// temporary vectors of the full dimension before the first element of it is written, so it
-        /// is not sampled either, wherever it is nested.
+        /// is not sampled either, wherever it is nested. The same holds for a `Tensor`, which is
+        /// converted to nested arrays of all of its elements.
         const bool is_json = column_with_type.type->getTypeId() == TypeIndex::Object;
         bool has_aggregate_function_state = false;
         bool renders_whole_values = false;
@@ -138,7 +140,7 @@ std::vector<ColumnSampling> columnsSampling(const Block & block)
             {
                 renders_whole_values = true;
             }
-            else if (typeid_cast<const ColumnQBit *>(&column))
+            else if (typeid_cast<const ColumnQBit *>(&column) || typeid_cast<const ColumnTensor *>(&column))
             {
                 renders_whole_values = true;
             }

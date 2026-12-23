@@ -600,12 +600,18 @@ bool ParserDataType::parseImpl(Pos & pos, ASTPtr & node, Expected & expected)
                 data_type_parser.parse(pos, arg, expected);
             }
         }
+        else if (type_name == "Tensor" && arg_num == 1)
+        {
+            /// The shape, for example, `[768, 10]`.
+            ParserArrayOfLiterals shape_parser;
+            shape_parser.parse(pos, arg, expected);
+        }
         else
         {
             ParserDataType data_type_parser;
             /// Only accept simple literals (numbers, strings, NULL, ...) as
             /// data-type arguments. We deliberately do NOT accept collection
-            /// literals like `(1)`, `[1, 2]` or `{a: 1}` here: no real data
+            /// literals like `(1)`, `[1, 2]` or `{a: 1}` here: no other data
             /// type takes a tuple/array/map literal as an argument, and
             /// accepting them produces an `ASTLiteral` with `Field::Tuple`
             /// (or `Field::Array`) inside the type's argument list. The

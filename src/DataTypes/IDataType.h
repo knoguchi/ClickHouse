@@ -530,6 +530,7 @@ struct WhichDataType
     [[nodiscard]] constexpr bool isArray() const { return idx == TypeIndex::Array; }
     [[nodiscard]] constexpr bool isTuple() const { return idx == TypeIndex::Tuple; }
     [[nodiscard]] constexpr bool isQBit() const { return idx == TypeIndex::QBit; }
+    [[nodiscard]] constexpr bool isTensor() const { return idx == TypeIndex::Tensor; }
     [[nodiscard]] constexpr bool isMap() const {return idx == TypeIndex::Map; }
     [[nodiscard]] constexpr bool isSet() const { return idx == TypeIndex::Set; }
     [[nodiscard]] constexpr bool isInterval() const { return idx == TypeIndex::Interval; }
@@ -615,6 +616,7 @@ bool isIPv6(TYPE data_type); \
 bool isArray(TYPE data_type); \
 bool isTuple(TYPE data_type); \
 bool isQBit(TYPE data_type); \
+bool isTensor(TYPE data_type); \
 bool isMap(TYPE data_type); \
 bool isInterval(TYPE data_type); \
 bool isVariant(TYPE data_type); \

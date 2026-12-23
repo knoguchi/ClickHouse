@@ -11,6 +11,7 @@
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnObject.h>
 #include <Columns/ColumnQBit.h>
+#include <Columns/ColumnTensor.h>
 #include <Columns/ColumnDynamic.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnStringHelpers.h>
@@ -42,6 +43,7 @@
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeObject.h>
 #include <DataTypes/DataTypeQBit.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeUUID.h>
@@ -4203,7 +4205,7 @@ llvm::Value * convertCompileImpl(llvm::IRBuilderBase & builder, const ValuesWith
 ///
 /// - a date-time in a time zone with a UTC offset transition: in a fall-back hour two distinct
 ///   instants have the same local wall-clock representation;
-/// - a floating-point number, also as a `QBit` element, because every `NaN` payload is rendered as the
+/// - a floating-point number, also as a `QBit` or a `Tensor` element, because every `NaN` payload is rendered as the
 ///   same `nan`, while hash tables compare floating-point keys bitwise and keep distinct payloads apart;
 /// - a `Date32`, because day numbers out of the type range are saturated to `0000-01-01` and
 ///   `9999-12-31` when formatted (see `ToStringMonotonicity`);
@@ -4226,7 +4228,7 @@ inline bool renderingCollapsesDistinctValues(const DataTypePtr & type)
         if (const auto * date_time = typeid_cast<const DataTypeDateTime *>(&nested))
             collapses = collapses || !date_time->getTimeZone().hasFixedOffset();
         else if (isFloat(nested) || isDate32(nested) || isDateTime64(nested) || isTime(nested) || isTime64(nested)
-                 || isVariant(nested) || isDynamic(nested) || isObject(nested))
+                 || isVariant(nested) || isDynamic(nested) || isObject(nested) || isTensor(nested))
             collapses = true;
         else if (const auto * qbit = typeid_cast<const DataTypeQBit *>(&nested))
             collapses = collapses || isFloat(qbit->getElementType());
@@ -6626,6 +6628,12 @@ private:
     /// bit-plane FixedStrings, without reconstructing the vector through floats (see the definition).
     static ColumnPtr repackQBit(
         const ColumnQBit & src, size_t from_element_size, size_t to_element_size, size_t dimension, size_t from_stride, size_t to_stride);
+
+    /// CAST to `Tensor` from `String` or from nested arrays with as many levels as there are dimensions.
+    WrapperType createTensorWrapper(const DataTypePtr & from_type, const DataTypeTensor & to_type, bool requested_result_is_nullable) const;
+
+    /// CAST from `Tensor` to nested arrays.
+    WrapperType createTensorToArrayWrapper(const DataTypeTensor & from_type, const DataTypeArray & to_type) const;
 
     /// The case of: tuple([key1, key2, ..., key_n], [value1, value2, ..., value_n])
     WrapperType createTupleToMapWrapper(const DataTypes & from_kv_types, const DataTypes & to_kv_types) const;

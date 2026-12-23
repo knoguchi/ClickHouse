@@ -26,6 +26,7 @@
 #include <Columns/ColumnNullable.h>
 #include <Columns/ColumnObject.h>
 #include <Columns/ColumnQBit.h>
+#include <Columns/ColumnTensor.h>
 #include <Columns/ColumnReplicated.h>
 #include <Columns/ColumnSparse.h>
 #include <Columns/ColumnTuple.h>
@@ -37,6 +38,7 @@
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeObject.h>
 #include <DataTypes/DataTypeQBit.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeVariant.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -884,6 +886,12 @@ static bool columnMatchesTypeStructure(const IColumn & column, const IDataType &
     {
         const auto * column_qbit = typeid_cast<const ColumnQBit *>(&column);
         return column_qbit && columnMatchesTypeStructure(*column_qbit->getTuple(), *type_qbit->getNestedType());
+    }
+
+    if (const auto * type_tensor = typeid_cast<const DataTypeTensor *>(&type))
+    {
+        const auto * column_tensor = typeid_cast<const ColumnTensor *>(&column);
+        return column_tensor && *column_tensor->getLayout() == *type_tensor->getLayout();
     }
 
     /// The internal structure of a `Dynamic` column is data-dependent: `enumerateStreams` takes

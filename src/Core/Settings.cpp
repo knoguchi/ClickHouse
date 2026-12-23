@@ -13054,6 +13054,10 @@ Enable table function `eval`.
 Enable the experimental `EXPLAIN SUBSTRAIT` statement that serializes the query plan to the Substrait format.
 )", EXPERIMENTAL | FEATURE_GATE, \
         {"27.1", false, false, "New setting to enable the experimental `EXPLAIN SUBSTRAIT` statement."}) \
+    DECLARE(Bool, allow_experimental_tensor_type, false, R"(
+Allows using the experimental data type [Tensor](/reference/data-types/tensor) in `CREATE` and `ALTER` queries and as the target of `CAST`.
+)", EXPERIMENTAL | FEATURE_GATE, \
+        {"27.1", false, false, "New setting to allow the experimental `Tensor` data type."}) \
     DECLARE(Bool, allow_experimental_gpu_aggregation, false, R"(
 Compute a `GROUP BY` over a `MergeTree` table on a CUDA GPU: the compressed blocks of the columns are sent to the device,
 which decompresses them, evaluates the `PREWHERE`, computes the aggregated expressions and groups the rows, and only the

@@ -1,0 +1,48 @@
+Constants
+[4,5]	Tensor(Float32, [2])
+[[19,22],[43,50]]	Tensor(Float64, [2, 2])
+Inference with shared weights
+0	[2,3]
+1	[3,3]
+2	[4,3]
+3	[5,3]
+4	[6,3]
+0	[4,6]
+1	[6,6]
+2	[8,6]
+3	[10,6]
+4	[12,6]
+Weights in every row
+0	1	[2,3]
+0	2	[4,6]
+1	1	[3,3]
+1	2	[6,6]
+Constant features
+1	[2,2]
+2	[4,4]
+NULL
+0	[10]	Nullable(Tensor(Float32, [1]))
+1	\N	Nullable(Tensor(Float32, [1]))
+2	[12]	Nullable(Tensor(Float32, [1]))
+0	[10]	Nullable(Tensor(Float32, [1]))
+1	\N	Nullable(Tensor(Float32, [1]))
+2	[12]	Nullable(Tensor(Float32, [1]))
+0	\N	Nullable(Tensor(Float32, [2]))
+1	\N	Nullable(Tensor(Float32, [2]))
+\N
+The old analyzer
+0	[2,3]
+1	[3,3]
+2	[4,3]
+3	[5,3]
+4	[6,3]
+No rows
+Errors
+Many rows, compared with a computation on arrays
+200000	200000
+Distributed
+0	[2,3]
+0	[2,3]
+1	[3,3]
+1	[3,3]
+[6.5]

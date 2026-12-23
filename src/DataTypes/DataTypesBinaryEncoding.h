@@ -78,7 +78,8 @@ enum class BinaryTypeIndex : uint8_t
     QBitWithStride = 0x37,
     UInt512 = 0x38,
     Int512 = 0x39,
-    Decimal512 = 0x3A
+    Decimal512 = 0x3A,
+    Tensor = 0x3B
 };
 
 /// Maximum value of BinaryTypeIndex + 1, used for sizing the index array in SimpleDataTypesCache.
@@ -147,6 +148,7 @@ Binary encoding for ClickHouse data types:
 | UInt512                                                                                                 | 0x38                                                                                                                                                                                                                                                                                                                                                                     |
 | Int512                                                                                                  | 0x39                                                                                                                                                                                                                                                                                                                                                                     |
 | Decimal512(P, S)                                                                                        | 0x3A<uint8_precision><uint8_scale>                                                                                                                                                                                                                                                                                                                                       |
+| Tensor(T, [d1, ..., dN])                                                                                | 0x3B<element_type_encoding><var_uint_rank><var_uint_d1>...<var_uint_dN>                                                                                                                                                                                                                                                                                                  |
 |---------------------------------------------------------------------------------------------------------|--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 
 For type QBit the 0x37 encoding is used only when stride differs from the dimension N. When stride == N (including when the third argument is written explicitly, as in QBit(Float32, 4, 4)) the type is canonicalized to the two-argument QBit(T, N) form and encoded as 0x36 above, so its binary encoding stays byte-identical to a non-strided QBit.

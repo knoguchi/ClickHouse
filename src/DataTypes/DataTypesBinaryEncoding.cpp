@@ -11,6 +11,7 @@
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeObject.h>
 #include <DataTypes/DataTypeQBit.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <DataTypes/DataTypeVariant.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeUUID.h>
@@ -166,6 +167,8 @@ BinaryTypeIndex getBinaryTypeIndex(const DataTypePtr & type)
             return BinaryTypeIndex::Decimal256;
         case TypeIndex::Decimal512:
             return BinaryTypeIndex::Decimal512;
+        case TypeIndex::Tensor:
+            return BinaryTypeIndex::Tensor;
         case TypeIndex::UUID:
             return BinaryTypeIndex::UUID;
         case TypeIndex::Array:
@@ -423,6 +426,16 @@ void encodeDataTypeImpl(const DataTypePtr & type, WriteBuffer & buf, UInt64 vers
             writeVarUInt(element_types.size(), buf);
             for (const auto & element_type : element_types)
                 encodeDataTypeImpl<encode_for_hash_calculation>(element_type, buf, version);
+            break;
+        }
+        case BinaryTypeIndex::Tensor:
+        {
+            const auto & tensor_type = assert_cast<const DataTypeTensor &>(*type);
+            const auto & layout = *tensor_type.getLayout();
+            writeBinary(UInt8(layout.element_type == TypeIndex::Float32 ? BinaryTypeIndex::Float32 : BinaryTypeIndex::Float64), buf);
+            writeVarUInt(layout.shape.size(), buf);
+            for (UInt64 dimension : layout.shape)
+                writeVarUInt(dimension, buf);
             break;
         }
         case BinaryTypeIndex::QBit:
@@ -725,6 +738,18 @@ static DataTypePtr decodeDataTypeImpl(ReadBuffer & buf, size_t & complexity, siz
             readVarUInt(dimension, buf);
             /// Non-strided QBit: the stride defaults to the dimension.
             return make_intrusive<DataTypeQBit>(element_type, dimension, dimension);
+        }
+        case BinaryTypeIndex::Tensor:
+        {
+            auto element_type = decodeDataTypeImpl(buf, complexity, max_complexity, stored_definition);
+            size_t rank = 0;
+            readVarUInt(rank, buf);
+            if (rank > TensorLayout::MAX_RANK)
+                throw Exception(ErrorCodes::INCORRECT_DATA, "Too many dimensions of Tensor data type: {}", rank);
+            VectorWithMemoryTracking<UInt64> shape(rank);
+            for (auto & dimension : shape)
+                readVarUInt(dimension, buf);
+            return make_intrusive<DataTypeTensor>(std::make_shared<const TensorLayout>(element_type->getTypeId(), std::move(shape)));
         }
         case BinaryTypeIndex::QBitWithStride:
         {

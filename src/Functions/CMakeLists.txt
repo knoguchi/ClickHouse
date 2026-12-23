@@ -154,6 +154,10 @@ if (TARGET ch_contrib::pocketfft)
     list (APPEND PRIVATE_LIBS ch_contrib::pocketfft)
 endif()
 
+if (TARGET ch_rust::tensor_engine)
+    list (APPEND PRIVATE_LIBS ch_rust::tensor_engine)
+endif()
+
 if (TARGET ch_contrib::crc32-vpmsum)
     list (APPEND PUBLIC_LIBS ch_contrib::crc32-vpmsum)
 endif()

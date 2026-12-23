@@ -12,6 +12,8 @@ pub use _ch_rust_pco;
 pub use _ch_rust_polyglot;
 #[cfg(feature = "prql")]
 pub use _ch_rust_prql;
+#[cfg(feature = "tensor_engine")]
+pub use _ch_rust_tensor_engine;
 #[cfg(feature = "vortex")]
 pub use _ch_rust_vortex;
 #[cfg(feature = "wasmtime")]

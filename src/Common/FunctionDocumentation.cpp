@@ -128,6 +128,8 @@ String mapTypesToTypesWithLinks(const std::vector<std::string> & types, const Fu
             result += "`](/reference/syntax#null)";
         else if (type.starts_with("QBit")) /// "QBit(T, UInt64)", "QBit(Float64, UInt64)", ...
             result += "`](/reference/data-types/qbit)";
+        else if (type.starts_with("Tensor")) /// "Tensor(T, [n])", "Tensor(T, [n, m])", ...
+            result += "`](/reference/data-types/tensor)";
         else
             throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected data type in function {}: {}", syntax, type);
     }

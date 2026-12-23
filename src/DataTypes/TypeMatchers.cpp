@@ -808,6 +808,15 @@ public:
     [[nodiscard]] size_t getIndex() const override { return 0; }
 };
 
+/// Matches the `Tensor(...)` data type.
+class TypeMatcherTensor : public ITypeMatcher
+{
+public:
+    [[nodiscard]] std::string toString() const override { return "Tensor"; }
+    bool match(const DataTypePtr & type, Variables &, size_t, size_t, std::string &) const override { return isTensor(type); }
+    [[nodiscard]] size_t getIndex() const override { return 0; }
+};
+
 /// Matches a Tuple with at least one element. The bare `Tuple` matcher accepts
 /// any tuple including the empty `Tuple()`; this matcher is for functions
 /// (e.g. `tupleElement`, `flattenTuple`) that require a non-empty tuple.
@@ -1143,6 +1152,7 @@ void registerTypeMatchers()
     registerTypeMatcherWithNoArguments<TypeMatcherBool>(factory);
     registerTypeMatcherWithNoArguments<TypeMatcherInterval>(factory);
     registerTypeMatcherWithNoArguments<TypeMatcherQBit>(factory);
+    registerTypeMatcherWithNoArguments<TypeMatcherTensor>(factory);
     registerTypeMatcherWithNoArguments<TypeMatcherNonEmptyTuple>(factory);
     registerTypeMatcherWithNoArguments<TypeMatcherRepresentedByNumber>(factory);
     registerTypeMatcherWithNoArguments<TypeMatcherSet>(factory);

@@ -1254,6 +1254,21 @@ SELECT [1.0, 2.0, 3.0, 4.0]::QBit(Float32, 4)
 0x00, 0x00, 0x80, 0x40, // 4.0 as Float32
 ```
 
+### Tensor {#tensor}
+
+`Tensor(T, [d1, d2, ...])` is encoded as its elements one after another in the row-major order, each as a little-endian `Float32` or `Float64`. There is no length: the number of elements, the product of the dimensions, is known from the type.
+
+Sample encoding of `Tensor(Float32, [1, 2])` containing `[[1.0, 2.0]]`:
+
+```sql
+SELECT [[1.0, 2.0]]::Tensor(Float32, [1, 2])
+```
+
+```text
+0x00, 0x00, 0x80, 0x3F, // 1.0 as Float32
+0x00, 0x00, 0x00, 0x40, // 2.0 as Float32
+```
+
 ## Format settings {#format-settings}
 
 <RowBinaryFormatSettings/>

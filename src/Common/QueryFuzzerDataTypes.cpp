@@ -17,6 +17,7 @@
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeObject.h>
 #include <DataTypes/DataTypeQBit.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <DataTypes/DataTypeString.h>
 #include <DataTypes/DataTypeTime64.h>
 #include <DataTypes/DataTypeTuple.h>
@@ -664,6 +665,14 @@ DataTypePtr QueryFuzzer::getRandomType()
             return makeRandomObject();
         case TypeIndex::QBit:
             return makeRandomQBit();
+        case TypeIndex::Tensor:
+        {
+            VectorWithMemoryTracking<UInt64> shape(fuzz_rand() % 3 + 1);
+            for (auto & dimension : shape)
+                dimension = fuzz_rand() % 8 + 1;
+            return make_intrusive<DataTypeTensor>(std::make_shared<const TensorLayout>(
+                fuzz_rand() % 2 ? TypeIndex::Float32 : TypeIndex::Float64, std::move(shape)));
+        }
         case TypeIndex::AggregateFunction: {
             const size_t nargs = fuzz_rand() % 3;
             String name = "count";

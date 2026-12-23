@@ -12,6 +12,8 @@
 #include <Formats/JSONExtractTree.h>
 #include <Formats/SchemaInferenceUtils.h>
 
+#include <ranges>
+
 #if USE_SIMDJSON
 #include <Common/JSONParsers/SimdJSONParser.h>
 #elif USE_RAPIDJSON
@@ -1159,6 +1161,9 @@ FunctionCast::WrapperType FunctionCast::createArrayWrapper(const DataTypePtr & f
         }
     }
 
+    if (const auto * from_type_tensor = checkAndGetDataType<DataTypeTensor>(from_type_untyped.get()))
+        return createTensorToArrayWrapper(*from_type_tensor, to_type);
+
     DataTypePtr from_type_holder;
     const auto * from_type = checkAndGetDataType<DataTypeArray>(from_type_untyped.get());
     const auto * from_type_map = checkAndGetDataType<DataTypeMap>(from_type_untyped.get());
@@ -1398,6 +1403,129 @@ FunctionCast::WrapperType FunctionCast::createTupleWrapper(
         }
 
         return ColumnTuple::create(converted_columns);
+    };
+}
+
+FunctionCast::WrapperType FunctionCast::createTensorWrapper(
+    const DataTypePtr & from_type, const DataTypeTensor & to_type, bool requested_result_is_nullable) const
+{
+    const bool reports_failures = requested_result_is_nullable && cast_type == CastType::accurateOrNull;
+
+    if (checkAndGetDataType<DataTypeString>(from_type.get()))
+        return createStringParsingWrapper(reports_failures);
+
+    if (!checkAndGetDataType<DataTypeArray>(from_type.get()))
+    {
+        if (reports_failures)
+            return createToNullableColumnWrapper();
+
+        /// `Tensor` to the same `Tensor` never reaches here, see `createIdentityWrapper`.
+        throw Exception(
+            ErrorCodes::TYPE_MISMATCH,
+            "CAST AS Tensor can only be performed from String or Array. Left type: {}, right type: {}",
+            from_type->getName(),
+            to_type.getName());
+    }
+
+    /// Convert the elements first, and then check the shape and copy them. An element that cannot be converted
+    /// makes the whole value NULL if failures are reported as NULLs.
+    DataTypePtr arrays_type = to_type.getArraysType();
+    if (reports_failures)
+        arrays_type = to_type.getArraysTypeOf(makeNullable(to_type.getLayout()->dispatchByElementType(
+            []<typename T>(T) -> DataTypePtr { return make_intrusive<DataTypeNumber<T>>(); })));
+
+    return [arrays_function = prepareUnpackDictionaries(from_type, arrays_type), from_type, arrays_type, layout = to_type.getLayout(), reports_failures](
+               ColumnsWithTypeAndName & arguments,
+               const DataTypePtr & /*result_type*/,
+               const ColumnNullable * nullable_source,
+               size_t input_rows_count) -> ColumnPtr
+    {
+        ColumnsWithTypeAndName arrays_arguments{{arguments.front().column, from_type, ""}};
+        ColumnPtr arrays = arrays_function(arrays_arguments, arrays_type, nullptr, input_rows_count);
+        arrays = arrays->convertToFullColumnIfConst();
+
+        /// For every element, whether its conversion failed. Its offsets are those of the arrays.
+        ColumnPtr element_null_map;
+        if (reports_failures)
+        {
+            VectorWithMemoryTracking<ColumnPtr> offsets;
+            ColumnPtr elements = arrays;
+            for (size_t i = 0; i < layout->getRank(); ++i)
+            {
+                const auto & array = assert_cast<const ColumnArray &>(*elements);
+                offsets.push_back(array.getOffsetsPtr());
+                elements = array.getDataPtr();
+            }
+
+            const auto & nullable_elements = assert_cast<const ColumnNullable &>(*elements);
+            if (nullable_elements.hasNullMap())
+                element_null_map = nullable_elements.tryGetNullMapColumnPtr();
+
+            arrays = nullable_elements.getNestedColumnPtr();
+            for (const auto & level_offsets : offsets | std::views::reverse)
+                arrays = ColumnArray::create(arrays, level_offsets);
+        }
+
+        /// The first element of the value in the row. All arrays before the last level are not empty here.
+        auto get_elements_begin = [&](size_t row)
+        {
+            const IColumn * level = arrays.get();
+            size_t begin = row;
+            for (size_t i = 0; i < layout->getRank(); ++i)
+            {
+                const auto & array = assert_cast<const ColumnArray &>(*level);
+                begin = array.getOffset(begin);
+                level = &array.getData();
+            }
+            return begin;
+        };
+
+        /// The arrays of a NULL row are a placeholder, whose shape does not have to match.
+        std::optional<NullMapView> source_null_map;
+        if (nullable_source)
+            source_null_map = nullable_source->tryGetNullMapData();
+
+        auto result = ColumnTensor::create(layout);
+        result->reserve(input_rows_count);
+        auto failed_rows = ColumnUInt8::create(reports_failures ? input_rows_count : 0, UInt8(0));
+
+        for (size_t row = 0; row < input_rows_count; ++row)
+        {
+            if (source_null_map && (*source_null_map)[row])
+            {
+                result->insertDefault();
+            }
+            else if (!reports_failures)
+            {
+                result->insertFromNestedArrays(*arrays, row);
+            }
+            else if (!result->tryInsertFromNestedArrays(*arrays, row))
+            {
+                result->insertDefault();
+                failed_rows->getData()[row] = 1;
+            }
+            else if (element_null_map)
+            {
+                const auto & null_map_data = assert_cast<const ColumnUInt8 &>(*element_null_map).getData();
+                const size_t begin = get_elements_begin(row);
+                failed_rows->getData()[row] = !memoryIsZero(null_map_data.data(), begin, begin + layout->num_elements);
+            }
+        }
+
+        if (reports_failures)
+            return ColumnNullable::create(std::move(result), std::move(failed_rows));
+        return result;
+    };
+}
+
+FunctionCast::WrapperType FunctionCast::createTensorToArrayWrapper(const DataTypeTensor & from_type, const DataTypeArray & to_type) const
+{
+    return [arrays_function = prepareUnpackDictionaries(from_type.getArraysType(), to_type.getPtr()), arrays_type = from_type.getArraysType()](
+               ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type, const ColumnNullable *, size_t input_rows_count) -> ColumnPtr
+    {
+        const auto & tensors = assert_cast<const ColumnTensor &>(*arguments.front().column);
+        ColumnsWithTypeAndName arrays_arguments{{tensors.convertToNestedArrays(), arrays_type, ""}};
+        return arrays_function(arrays_arguments, result_type, nullptr, input_rows_count);
     };
 }
 
@@ -5561,6 +5689,8 @@ FunctionCast::WrapperType FunctionCast::prepareImpl(const DataTypePtr & from_typ
             return createTupleWrapper(from_type, checkAndGetDataType<DataTypeTuple>(to_type.get()), requested_result_is_nullable);
         case TypeIndex::QBit:
             return createQBitWrapper(from_type, static_cast<const DataTypeQBit &>(*to_type), requested_result_is_nullable);
+        case TypeIndex::Tensor:
+            return createTensorWrapper(from_type, static_cast<const DataTypeTensor &>(*to_type), requested_result_is_nullable);
         case TypeIndex::Map:
             return createMapWrapper(from_type, checkAndGetDataType<DataTypeMap>(to_type.get()));
         case TypeIndex::Object:

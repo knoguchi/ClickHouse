@@ -55,11 +55,12 @@ enum class TypeIndex : uint8_t
     JSONPaths,
     Variant,
     Dynamic,
-    /// The 512-bit types are at the end, so that the numbers of the other types stay as they were:
+    /// The 512-bit types and those after them are at the end, so that the numbers of the other types stay as they were:
     /// hashes of data types depend on the numbers, and so does the order of whatever is ordered by these hashes.
     UInt512,
     Int512,
-    Decimal512
+    Decimal512,
+    Tensor
 };
 
 /**

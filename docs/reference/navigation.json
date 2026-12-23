@@ -288,6 +288,7 @@
             "reference/data-types/enum",
             "reference/data-types/geo",
             "reference/data-types/qbit",
+            "reference/data-types/tensor",
             "reference/data-types/domains/index"
           ]
         },

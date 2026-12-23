@@ -9,6 +9,7 @@
 #include <DataTypes/DataTypeMap.h>
 #include <DataTypes/DataTypeNullable.h>
 #include <DataTypes/DataTypeQBit.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypeVariant.h>
 #include <DataTypes/DataTypesDecimal.h>
@@ -247,6 +248,8 @@ ColumnPtr getDateTime64CastLossMap(
             to_element_type = to_array->getNestedType();
         else if (const auto * to_qbit = typeid_cast<const DataTypeQBit *>(to_type.get()))
             to_element_type = to_qbit->getElementType();
+        else if (const auto * to_tensor = typeid_cast<const DataTypeTensor *>(to_type.get()))
+            to_element_type = assert_cast<const DataTypeArray &>(*to_tensor->getArraysType()).getNestedType();
         if (to_element_type)
         {
             const auto & array = assert_cast<const ColumnArray &>(*column);

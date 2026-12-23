@@ -279,6 +279,8 @@ bool canBeSafelyCast(const DataTypePtr & from_type, const DataTypePtr & to_type)
         }
         case TypeIndex::QBit:
             return to_which_type.isQBit();
+        case TypeIndex::Tensor:
+            return to_which_type.isString();
         case TypeIndex::Object:
         {
             if (to_which_type.isString())
