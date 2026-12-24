@@ -31,7 +31,7 @@ The cache follows the table
 06414_cached	1	0
 06414_changed	0	1
 Weights of 8-bit numbers
-(([3],[-126,65.5,12]),([3,2],[1,-128,2,127,3,0]))	Tuple(Tensor(Float32), Tensor(Int8))
+(([3],[8319,-3937,762]),([3,2],[1,-128,2,127,3,0]))	Tuple(Tensor(Float32), Tensor(Int8))
 Row 1:
 ──────
 tupleElement(y, 1): ([2],[13,26])

@@ -83,6 +83,7 @@ WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comm
 ORDER BY log_comment;
 
 SELECT 'Weights of 8-bit numbers';
+-- `matmul` rounds `x` to 8 bits too. With 127 as the largest element, integers stay as they are.
 CREATE TABLE weights_int8 (position UInt32, tensor Variant(Tensor(Float32), Tensor(Int8))) ENGINE = MergeTree ORDER BY position SETTINGS allow_suspicious_variant_types = 1;
 INSERT INTO weights_int8 SELECT 0, ([2, 3], [1, 2, 3, -128, 127, 0])::Tensor(Int8);
 INSERT INTO weights_int8 SELECT 1, ([3], [1, 0.5, 2])::Tensor(Float32);
@@ -92,7 +93,7 @@ SELECT tensor_run('
   (shared scales Float32 (3))
   (per_row x Float32)
   (output (mul (matmul x weights) scales)
-          (transpose weights 1 0)))', 'weights_int8', ([2], [2, 1])::Tensor(Float32)) AS y, toTypeName(y);
+          (transpose weights 1 0)))', 'weights_int8', ([2], [127, -64])::Tensor(Float32)) AS y, toTypeName(y);
 DROP TABLE weights_int8;
 -- The scale is 1 in the first column and 2 in the second one, and the numbers are 0, 1, ..., 31.
 CREATE TABLE weights_q8 (position UInt32, tensor Variant(Tensor(Float32), Tensor(Q8_0))) ENGINE = MergeTree ORDER BY position SETTINGS allow_suspicious_variant_types = 1;

@@ -257,6 +257,8 @@ The type is a Tuple `Tuple(shape Array(UInt64), data Array(UInt8))`, where `shap
 
 Only `tensor_run` computes with this type.
 
+In a product with a matrix of either type, `matmul` rounds the `Float32` operand to 8 bits too. Every 32 elements of a row have a common scale.
+
 ## Limitations {#limitations}
 
 The limitations are for tensors with a shape in the type.
