@@ -1257,6 +1257,7 @@ class FunctionBinaryArithmetic : public IFunction, WithContext
     FunctionOverloadResolverPtr prepared_merge_intervals_function;
     FunctionOverloadResolverPtr prepared_tuple_function;
     FunctionOverloadResolverPtr prepared_tuple_and_number_function;
+    FunctionOverloadResolverPtr prepared_tensor_function;
 
     /// Same-typed sibling built for the array element types. executeArraysImpl/executeArrayWithNumericImpl
     /// evaluate the operation on the array element types, which differ from this function's (array)
@@ -1502,6 +1503,20 @@ class FunctionBinaryArithmetic : public IFunction, WithContext
         }
 
         return FunctionFactory::instance().get(function_name, context_);
+    }
+
+    /// The sum or the product of two tensors, or of a tensor and a number.
+    static FunctionOverloadResolverPtr
+    getFunctionForTensorArithmetic(const DataTypePtr & type0, const DataTypePtr & type1, ContextPtr context_)
+    {
+        if constexpr (is_plus || is_multiply)
+        {
+            const auto left = removeNullable(type0);
+            const auto right = removeNullable(type1);
+            if (context_ && ((isTensor(left) && (isTensor(right) || isNativeNumber(right))) || (isNativeNumber(left) && isTensor(right))))
+                return FunctionFactory::instance().get(is_plus ? "tensorPlus" : "tensorMultiply", context_);
+        }
+        return {};
     }
 
     static FunctionOverloadResolverPtr
@@ -2637,6 +2652,7 @@ public:
             prepared_merge_intervals_function = getFunctionForMergeIntervalsArithmetic(type0, type1, context_);
             prepared_tuple_function = getFunctionForTupleArithmetic(type0, type1, context_);
             prepared_tuple_and_number_function = getFunctionForTupleAndNumberArithmetic(type0, type1, context_);
+            prepared_tensor_function = getFunctionForTensorArithmetic(type0, type1, context_);
 
             /// Array operands are handled element-wise by re-evaluating the operation on the element
             /// types (see executeArraysImpl/executeArrayWithNumericImpl). Build that sub-function here so
@@ -2735,6 +2751,10 @@ public:
             return true;
 
         if (interval_function_can_throw)
+            return true;
+
+        /// It does not throw, but takes long to compute.
+        if (prepared_tensor_function)
             return true;
 
         /// An integer division of a floating-point value throws for an infinite or too large value or quotient.
@@ -3103,6 +3123,10 @@ public:
             auto function = function_builder->build(new_arguments);
             return function->getResultType();
         }
+
+        /// Special case when the function is plus or multiply, and at least one of arguments is Tensor.
+        if (auto function_builder = getFunctionForTensorArithmetic(arguments[0], arguments[1], context_))
+            return function_builder->build({{nullptr, arguments[0], ""}, {nullptr, arguments[1], ""}})->getResultType();
 
         /// Special case when the function is multiply or divide, one of arguments is Tuple and another is Number.
         if (auto function_builder = getFunctionForTupleAndNumberArithmetic(arguments[0], arguments[1], context_))
@@ -4186,6 +4210,12 @@ template <typename LeftColumnType, typename A, typename B>
             return prepared_tuple_function->build(arguments)->execute(arguments, result_type, input_rows_count, /* dry_run = */ false);
         }
 
+        /// Special case when the function is plus or multiply, and at least one of arguments is Tensor.
+        if (prepared_tensor_function)
+        {
+            return prepared_tensor_function->build(arguments)->execute(arguments, result_type, input_rows_count, /* dry_run = */ false);
+        }
+
         /// Special case when the function is multiply or divide, one of arguments is Tuple and another is Number.
         if (prepared_tuple_and_number_function)
         {
@@ -4481,6 +4511,7 @@ template <typename LeftColumnType, typename A, typename B>
                 return false;
         }
         return canBeExecutedOnDefaultArguments() && !prepared_tuple_function && !prepared_tuple_and_number_function
+            && !prepared_tensor_function
             && !interval_function_can_throw;
     }
 };

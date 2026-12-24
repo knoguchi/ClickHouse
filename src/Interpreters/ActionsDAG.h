@@ -421,6 +421,13 @@ public:
     static bool isCompiledAlwaysFalse(const Node & node, const std::function<bool(const Node *)> & is_always_false);
 #endif
 
+#if USE_TENSOR_ENGINE
+    /// Replaces nested functions of tensors by one function that computes them as a graph.
+    void fuseTensorFunctions(
+        const UnorderedSetWithMemoryTracking<const Node *> & lazy_executed_nodes = {},
+        std::shared_ptr<const ActionsDAG> * unfused_actions_dag = nullptr);
+#endif
+
     using NodeMapping = UnorderedMapWithMemoryTracking<const Node *, const Node *>;
     ActionsDAG clone(NodeMapping & old_to_new_nodes) const;
     [[nodiscard]] ActionsDAG clone() const;

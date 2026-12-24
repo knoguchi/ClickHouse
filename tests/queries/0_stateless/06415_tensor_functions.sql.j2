@@ -1,0 +1,93 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+SET allow_experimental_tensor_type = 1;
+
+SELECT 'Functions';
+SELECT softmax([0, 0]::Tensor(Float32, [2])) AS x, toTypeName(x);
+SELECT softmax([[0, 0], [1, 1]]::Tensor(Float64, [2, 2])) AS x, toTypeName(x);
+SELECT [1, 2]::Tensor(Float32, [2]) + [10, 20]::Tensor(Float32, [2]) AS x, toTypeName(x);
+SELECT [1, 2]::Tensor(Float32, [2]) * [10, 20]::Tensor(Float32, [2]) AS x, toTypeName(x);
+SELECT [[1, 2], [3, 4]]::Tensor(Float32, [2, 2]) + [10, 20]::Tensor(Float32, [2]) AS x, toTypeName(x);
+SELECT [1, 2]::Tensor(Float32, [2]) * 10, 0.5 + [1, 2]::Tensor(Float32, [2]), tensorPlus([1]::Tensor(Float64, [1]), -1), tensorMultiply(2, [1]::Tensor(Float64, [1]));
+
+DROP TABLE IF EXISTS inference_data;
+DROP TABLE IF EXISTS model;
+CREATE TABLE inference_data (id UInt64, features Tensor(Float32, [3])) ENGINE = MergeTree ORDER BY id;
+CREATE TABLE model (version UInt32, weights Tensor(Float32, [3, 2]), bias Tensor(Float32, [2])) ENGINE = MergeTree ORDER BY version;
+INSERT INTO inference_data VALUES (1, [1, 2, 3]), (2, [1, 5, 0]), (3, [0, 0, 0]);
+INSERT INTO model VALUES (1, [[1, 0], [0, 1], [1, 1]], [2, 0]), (2, [[2, 0], [0, 2], [2, 2]], [0, 0]);
+
+SELECT 'Classifier';
+WITH (SELECT weights FROM model WHERE version = 1) AS w, (SELECT bias FROM model WHERE version = 1) AS b
+SELECT id, matmul(features, w) + b AS scores, arrayMap(x -> round(x, 4), softmax(matmul(features, w) + b)::Array(Float64)) FROM inference_data ORDER BY id;
+SELECT id, version, arrayMap(x -> round(x, 4), softmax(matmul(features, weights) + bias)::Array(Float64)) FROM inference_data CROSS JOIN model ORDER BY id, version;
+
+SELECT 'One graph';
+WITH (SELECT weights FROM model WHERE version = 1) AS w, (SELECT bias FROM model WHERE version = 1) AS b
+SELECT count() FROM inference_data WHERE NOT ignore(softmax(matmul(features, w) + b)) SETTINGS max_threads = 1, log_comment = '06415_fused';
+WITH (SELECT weights FROM model WHERE version = 1) AS w, (SELECT bias FROM model WHERE version = 1) AS b
+SELECT count() FROM inference_data WHERE NOT ignore(softmax(matmul(features, w) + b)) SETTINGS max_threads = 1, log_comment = '06415_separate', fuse_tensor_functions = 0;
+SYSTEM FLUSH LOGS query_log;
+SELECT log_comment, ProfileEvents['FunctionExecute'] - min(ProfileEvents['FunctionExecute']) OVER () AS additional_functions
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE '06415_%' ORDER BY log_comment;
+
+SELECT 'The same results with and without a graph';
+CREATE TABLE numbers_table (a Tensor(Float32, [4]), b Nullable(Tensor(Float32, [4])), m Tensor(Float32, [4, 4]), f Float64, i Int32, n Nullable(UInt8)) ENGINE = Memory;
+INSERT INTO numbers_table SELECT
+    arrayMap(x -> sin(number * 4 + x), range(4)),
+    if(number % 5 = 0, NULL, arrayMap(x -> cos(number * 4 + x), range(4))),
+    arrayMap(x -> arrayMap(y -> sin(number + x * 4 + y), range(4)), range(4)),
+    number / 7, number - 100, if(number % 7 = 0, NULL, number % 256)
+FROM numbers(20000);
+
+{% for query in [
+    "softmax(matmul(a, m) + b)",
+    "softmax(a) * softmax(a) + softmax(a)",
+    "(a + f) * i + n",
+    "matmul(a * 2, m * 0.5) + matmul(a, m)",
+    "matmul(matmul(m, m) + a, m + m)",
+    "if(i % 3 = 0, softmax(a + a), a * f + a)",
+    "[a + a * 2, softmax(a * 3)]",
+    "(softmax(a + b), (a + b) * 2, a + b)",
+    "arrayMap(x -> (a * x + a), [1, 2])",
+    "arrayMap(x -> softmax(x * 2 + a), [a, a + 1])",
+] -%}
+SELECT (SELECT sum(cityHash64(toString({{ query }}))) FROM numbers_table SETTINGS fuse_tensor_functions = 1) = (SELECT sum(cityHash64(toString({{ query }}))) FROM numbers_table SETTINGS fuse_tensor_functions = 0);
+{% endfor %}
+SELECT 'Compared with arrays';
+SELECT max(abs(z.1 - z.2)) < 1e-5 FROM
+(
+    SELECT arrayJoin(arrayZip(softmax(a * 2 + 1)::Array(Float64), arrayMap(x -> exp(2 * x) / arraySum(y -> exp(2 * y), a::Array(Float64)), a::Array(Float64)))) AS z FROM numbers_table
+);
+
+SELECT 'NULL';
+SELECT a + NULL, softmax(NULL) FROM numbers_table LIMIT 1;
+SELECT countIf(softmax(a + b) IS NULL), countIf((a + n) * 2 IS NULL) FROM numbers_table;
+
+SELECT 'JOIN';
+SELECT id, version, (features + features) * version FROM model INNER JOIN inference_data ON model.version = inference_data.id ORDER BY id;
+SELECT id, k, matmul(features, weights) * k + bias FROM (SELECT version, weights, bias, arrayJoin([1, 2]) AS k FROM model) AS m INNER JOIN inference_data ON m.version = inference_data.id ORDER BY id, k;
+
+SELECT 'The old analyzer, distributed queries, and views';
+WITH (SELECT weights FROM model WHERE version = 1) AS w, (SELECT bias FROM model WHERE version = 1) AS b
+SELECT id, matmul(features, w) * 2 + b FROM inference_data ORDER BY id SETTINGS enable_analyzer = 0;
+SELECT id, softmax(features * 0 + 1) * 3 FROM remote('127.0.0.{1,2}', currentDatabase(), inference_data) ORDER BY id;
+CREATE VIEW predictions AS SELECT id, matmul(features, weights) + bias AS scores FROM inference_data CROSS JOIN model WHERE version = 1;
+SELECT * FROM predictions ORDER BY id;
+DROP VIEW predictions;
+
+SELECT 'No rows';
+SELECT softmax(features + 1) FROM inference_data WHERE id > 100;
+
+SELECT 'Errors';
+SELECT softmax(1); -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
+SELECT softmax([1, 2]); -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
+SELECT [1, 2]::Tensor(Float32, [2]) + [1, 2, 3]::Tensor(Float32, [3]); -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
+SELECT [1, 2]::Tensor(Float32, [2]) + [1, 2]::Tensor(Float64, [2]); -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
+SELECT [1, 2]::Tensor(Float32, [2]) + 'a'; -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
+SELECT [1, 2]::Tensor(Float32, [2]) - 1; -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
+
+DROP TABLE numbers_table;
+DROP TABLE inference_data;
+DROP TABLE model;
