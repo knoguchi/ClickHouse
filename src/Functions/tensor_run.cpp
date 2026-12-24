@@ -497,7 +497,7 @@ REGISTER_FUNCTION(TensorRun)
     FunctionDocumentation::Description description = R"(
 Computes a graph of tensor operations, for example, a machine learning model, in every row.
 
-The graph is a string in the text format of Tensor Engine, which is described in its [specification](https://github.com/knoguchi/tensor-engine/blob/develop/docs/TENSOR_IR_SPEC.md).
+The graph is an S-expression in the text format of Tensor Engine, which is described in its [specification](https://github.com/knoguchi/tensor-engine/blob/develop/docs/TENSOR_IR_SPEC.md).
 Its shared inputs, the weights, are read from a table. The other inputs are the arguments of the function.
 
 The table with the weights must have an engine of the `MergeTree` family and the following columns:
@@ -527,11 +527,11 @@ SET allow_experimental_tensor_type = 1;
 CREATE TABLE weights (position UInt32, tensor Tensor(Float32)) ENGINE = MergeTree ORDER BY position;
 INSERT INTO weights VALUES (0, ([3, 2], [1, 0, 0, 1, 1, 1]));
 
-SELECT tensor_run('tensor-graph 1
-input Float32 per_row unknown
-input Float32 shared fixed 3 2
-matmul 0 1
-output 2', 'weights', ([3], [1, 2, 3])::Tensor(Float32)).1 AS res
+SELECT tensor_run('
+(graph
+  (per_row x Float32)
+  (shared w Float32 (3 2))
+  (output (matmul x w)))', 'weights', ([3], [1, 2, 3])::Tensor(Float32)).1 AS res
         )",
         R"(
 ┌─res─────────┐
