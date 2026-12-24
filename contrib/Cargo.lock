@@ -4955,7 +4955,7 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tensor-engine-core",
  "tensor-engine-cpu",
@@ -4965,25 +4965,25 @@ dependencies = [
 
 [[package]]
 name = "tensor-engine-core"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tensor-engine-cpu"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tensor-engine-core",
 ]
 
 [[package]]
 name = "tensor-engine-ir"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tensor-engine-core",
 ]
 
 [[package]]
 name = "tensor-engine-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "tensor-engine-core",
  "tensor-engine-cpu",

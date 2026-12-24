@@ -497,7 +497,7 @@ REGISTER_FUNCTION(TensorRun)
     FunctionDocumentation::Description description = R"(
 Computes a graph of tensor operations, for example, a machine learning model, in every row.
 
-The graph is an S-expression in the text format of Tensor Engine, which is described in its [specification](https://github.com/knoguchi/tensor-engine/blob/develop/docs/TENSOR_IR_SPEC.md).
+The graph is an S-expression in the text format of Tensor Engine, which is described in its [guide](https://github.com/knoguchi/tensor-engine/blob/v0.2.0/tensor-engine-ir/docs/graph-language.md).
 Its shared inputs, the weights, are read from a table. The other inputs are the arguments of the function.
 
 The table with the weights must have an engine of the `MergeTree` family and the following columns:
