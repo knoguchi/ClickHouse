@@ -52,7 +52,7 @@ dependencies = [
 name = "_ch_rust_tensor_engine"
 version = "0.1.0"
 dependencies = [
- "tensor-api",
+ "tensor-engine",
 ]
 
 [[package]]
@@ -4954,40 +4954,40 @@ dependencies = [
 ]
 
 [[package]]
-name = "tensor-api"
+name = "tensor-engine"
 version = "0.1.0"
 dependencies = [
- "tensor-backend-cpu",
- "tensor-core",
- "tensor-ir",
- "tensor-runtime",
+ "tensor-engine-core",
+ "tensor-engine-cpu",
+ "tensor-engine-ir",
+ "tensor-engine-runtime",
 ]
 
 [[package]]
-name = "tensor-backend-cpu"
+name = "tensor-engine-core"
+version = "0.1.0"
+
+[[package]]
+name = "tensor-engine-cpu"
 version = "0.1.0"
 dependencies = [
- "tensor-core",
+ "tensor-engine-core",
 ]
 
 [[package]]
-name = "tensor-core"
-version = "0.1.0"
-
-[[package]]
-name = "tensor-ir"
+name = "tensor-engine-ir"
 version = "0.1.0"
 dependencies = [
- "tensor-core",
+ "tensor-engine-core",
 ]
 
 [[package]]
-name = "tensor-runtime"
+name = "tensor-engine-runtime"
 version = "0.1.0"
 dependencies = [
- "tensor-backend-cpu",
- "tensor-core",
- "tensor-ir",
+ "tensor-engine-core",
+ "tensor-engine-cpu",
+ "tensor-engine-ir",
 ]
 
 [[package]]

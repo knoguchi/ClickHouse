@@ -6,4 +6,4 @@ version = "0.1.0"
 
 [dependencies]
 # The crate exports the C functions of `tensor_engine.h` itself, so this member only pulls it into the workspace.
-tensor-api = { path = "../tensor-engine/tensor-api" }
+tensor-engine = { path = "../tensor-engine/tensor-engine" }

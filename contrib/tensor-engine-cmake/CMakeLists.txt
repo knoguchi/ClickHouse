@@ -5,5 +5,5 @@ if (NOT ENABLE_TENSOR_ENGINE)
 endif()
 
 clickhouse_add_rust_member(_ch_rust_tensor_engine FEATURE tensor_engine)
-target_include_directories(_ch_rust_tensor_engine INTERFACE "${ClickHouse_SOURCE_DIR}/contrib/tensor-engine/tensor-api/include")
+target_include_directories(_ch_rust_tensor_engine INTERFACE "${ClickHouse_SOURCE_DIR}/contrib/tensor-engine/tensor-engine/include")
 add_library(ch_rust::tensor_engine ALIAS _ch_rust_tensor_engine)
