@@ -53,7 +53,7 @@ public:
 using TensorWeightCachePtr = std::shared_ptr<TensorWeightCache>;
 
 /// Returns the current weights in the table, from the cache if possible. Checks the access of the user in either case.
-/// The table is of the `MergeTree` family and has the columns `position` (0, 1, ...) and `tensor` (a `Tensor` without a shape).
+/// The table is of the `MergeTree` family and has the columns `position` (0, 1, ...) and `tensor` (a `Tensor` without a shape or a `Variant` of them).
 TensorWeightsPtr getTensorWeights(const StorageID & table_id, const ContextPtr & context);
 
 }

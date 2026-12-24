@@ -63,9 +63,15 @@ void dispatchByElementType(TypeIndex element_type, F && f)
         case TypeIndex::Float32: return f(Float32{});
         case TypeIndex::Float64: return f(Float64{});
         case TypeIndex::UInt32: return f(UInt32{});
+        case TypeIndex::Int8: return f(Int8{});
+        case TENSOR_Q8_0: return f(UInt8{});
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
     }
 }
+
+/// `Q8_0` has 32 elements in a block of 34 bytes.
+constexpr size_t q8_block_elements = 32;
+constexpr size_t q8_block_bytes = 34;
 
 /// A graph with the weights of one version of the table. Immutable, used by all threads of a query.
 class Model
@@ -204,11 +210,18 @@ private:
             overflow = false;
         }
 
+        const bool is_q8 = element_type == TENSOR_Q8_0;
+        if (is_q8)
+        {
+            overflow |= expected % q8_block_elements != 0;
+            overflow |= __builtin_mul_overflow(expected / q8_block_elements, q8_block_bytes, &expected);
+        }
+
         if (overflow || expected != num_elements)
             throw Exception(
                 ErrorCodes::SIZES_OF_ARRAYS_DONT_MATCH,
-                "The tensor in argument {} of function {} has {} elements, which does not match its shape [{}]",
-                number, function_name, num_elements, fmt::join(shape, ","));
+                "The tensor in argument {} of function {} has {} {}, which does not match its shape [{}]",
+                number, function_name, num_elements, is_q8 ? "bytes" : "elements", fmt::join(shape, ","));
     }
 
     const size_t number;
@@ -444,8 +457,8 @@ public:
                 element_type = tryGetElementTypeOfDynamicTensor(*type);
             if (element_type != expected)
                 throw Exception(
-                    ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT, "Illegal type {} of argument {} of function {}, expected Tensor({})",
-                    arguments[i].type->getName(), i + 1, name, expected);
+                    ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT, "Illegal type {} of argument {} of function {}, expected {}",
+                    arguments[i].type->getName(), i + 1, name, getDynamicTensorTypeName(expected));
         }
 
         DataTypes output_types;
@@ -489,7 +502,8 @@ Its shared inputs, the weights, are read from a table. The other inputs are the 
 
 The table with the weights must have an engine of the `MergeTree` family and the following columns:
 - `position` – an unsigned integer, the number of the shared input: 0, 1, and so on.
-- `tensor` – `Tensor(T)`, the weight.
+- `tensor` – `Tensor(T)`, the weight. If the weights have different types, `Variant(Tensor(T1), Tensor(T2), ...)`,
+  which can be created with the setting [`allow_suspicious_variant_types`](/reference/settings/session-settings#allow_suspicious_variant_types).
 
 The weights stay in memory for the next queries, up to the server setting [`tensor_weight_cache_size`](/reference/settings/server-settings/settings#tensor_weight_cache_size).
 They are read again when the table changes. A query uses the weights that the table had when the query was analyzed.

@@ -6,6 +6,7 @@
 #include <DataTypes/DataTypeTuple.h>
 #include <DataTypes/DataTypesNumber.h>
 #include <DataTypes/Serializations/SerializationTensor.h>
+#include <Parsers/ASTDataType.h>
 #include <Parsers/ASTLiteral.h>
 #include <Common/SipHash.h>
 
@@ -78,9 +79,11 @@ static DataTypePtr createShapeAndDataType(TypeIndex element_type)
         case TypeIndex::Float32: element = make_intrusive<DataTypeFloat32>(); break;
         case TypeIndex::Float64: element = make_intrusive<DataTypeFloat64>(); break;
         case TypeIndex::UInt32: element = make_intrusive<DataTypeUInt32>(); break;
+        case TypeIndex::Int8: element = make_intrusive<DataTypeInt8>(); break;
+        case TENSOR_Q8_0: element = make_intrusive<DataTypeUInt8>(); break;
         default:
             throw Exception(
-                ErrorCodes::BAD_ARGUMENTS, "The elements of Tensor data type without a shape must be Float32, Float64, or UInt32. Got: {}", element_type);
+                ErrorCodes::BAD_ARGUMENTS, "The elements of Tensor data type without a shape must be Float32, Float64, UInt32, Int8, or Q8_0. Got: {}", element_type);
     }
 
     return make_intrusive<DataTypeTuple>(
@@ -88,9 +91,14 @@ static DataTypePtr createShapeAndDataType(TypeIndex element_type)
         Strings{"shape", "data"});
 }
 
+String getDynamicTensorTypeName(TypeIndex element_type)
+{
+    return element_type == TENSOR_Q8_0 ? "Tensor(Q8_0)" : fmt::format("Tensor({})", element_type);
+}
+
 static DataTypeCustomDescPtr createDynamicTensorDesc(TypeIndex element_type)
 {
-    return std::make_unique<DataTypeCustomDesc>(std::make_unique<DataTypeDynamicTensorName>(fmt::format("Tensor({})", element_type)));
+    return std::make_unique<DataTypeCustomDesc>(std::make_unique<DataTypeDynamicTensorName>(getDynamicTensorTypeName(element_type)));
 }
 
 DataTypePtr createDynamicTensorType(TypeIndex element_type)
@@ -112,7 +120,8 @@ std::optional<TypeIndex> tryGetElementTypeOfDynamicTensor(const IDataType & type
         return {};
 
     const auto element_type = data->getNestedType()->getTypeId();
-    if (element_type != TypeIndex::Float32 && element_type != TypeIndex::Float64 && element_type != TypeIndex::UInt32)
+    if (element_type != TypeIndex::Float32 && element_type != TypeIndex::Float64 && element_type != TypeIndex::UInt32
+        && element_type != TypeIndex::Int8 && element_type != TENSOR_Q8_0)
         return {};
     return element_type;
 }
@@ -124,7 +133,16 @@ static std::pair<DataTypePtr, DataTypeCustomDescPtr> create(const ASTPtr & argum
             ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
             "Tensor data type must have one or two arguments: the type of the elements and, optionally, the shape, for example, Tensor(Float32, [768])");
 
+    if (const auto * name = arguments->children[0]->as<ASTDataType>(); name && name->name == "Q8_0" && !name->getArguments())
+    {
+        if (arguments->children.size() != 1)
+            throw Exception(ErrorCodes::BAD_ARGUMENTS, "Tensor(Q8_0) data type cannot have a shape");
+        return {createShapeAndDataType(TENSOR_Q8_0), createDynamicTensorDesc(TENSOR_Q8_0)};
+    }
+
     const DataTypePtr element_type = DataTypeFactory::instance().get(arguments->children[0]);
+    if (element_type->getTypeId() == TENSOR_Q8_0)
+        throw Exception(ErrorCodes::BAD_ARGUMENTS, "The elements of Tensor data type cannot be {}", element_type->getName());
 
     if (arguments->children.size() == 1)
         return {createShapeAndDataType(element_type->getTypeId()), createDynamicTensorDesc(element_type->getTypeId())};
@@ -209,7 +227,7 @@ ORDER BY id;
 
 ## Tensors of any shape {#tensors-of-any-shape}
 
-`Tensor(element_type)` without a shape stores tensors whose shapes differ from value to value. The type of the elements can also be `UInt32`, and the dimensions can be 0.
+`Tensor(element_type)` without a shape stores tensors whose shapes differ from value to value. The type of the elements can also be `UInt32` or `Int8`, and the dimensions can be 0.
 
 It is a [Tuple](/reference/data-types/tuple) of the shape and the elements in the row-major order: `Tuple(shape Array(UInt64), data Array(element_type))`. A value is written and read as such a tuple:
 
@@ -226,6 +244,18 @@ SELECT ([2, 3], [1, 2, 3, 4, 5, 6])::Tensor(Float32) AS x, x.shape, x.data;
 That the number of the elements matches the shape is checked when the value is used in a computation.
 
 The function `tensor_run` computes a whole model with such tensors. `matmul` accepts only tensors with a shape in the type.
+
+## 8-bit matrices {#8-bit-matrices}
+
+The weights of a model can be `Tensor(Int8)`. In `tensor_run`, `matmul` multiplies `Float32` by `Int8`. A scale is a weight of its own.
+
+`Tensor(Q8_0)` stores matrices, such as the weights of a language model, in about a quarter of the size of `Float32`. It is the format `Q8_0` of llama.cpp.
+
+A block has 32 elements in 34 bytes: a `Float16` scale and 32 `Int8`. An element is the scale multiplied by its `Int8`. A block is a part of a column of the matrix, and the columns follow each other, so the number of rows must be a multiple of 32.
+
+The type is a Tuple `Tuple(shape Array(UInt64), data Array(UInt8))`, where `shape` counts elements and `data` has the bytes of the blocks.
+
+Only `tensor_run` computes with this type.
 
 ## Limitations {#limitations}
 

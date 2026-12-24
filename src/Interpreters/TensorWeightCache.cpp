@@ -6,9 +6,11 @@
 #include <Access/EnabledRowPolicies.h>
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnTuple.h>
+#include <Columns/ColumnVariant.h>
 #include <Columns/ColumnsNumber.h>
 #include <Core/Settings.h>
 #include <DataTypes/DataTypeTensor.h>
+#include <DataTypes/DataTypeVariant.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/DatabaseCatalog.h>
 #include <Interpreters/ProcessList.h>
@@ -87,7 +89,47 @@ UInt128 getVersion(const MergeTreeData & table)
     return hash.get128();
 }
 
-TensorWeights loadWeights(const StorageID & table_id, TypeIndex element_type, const ContextPtr & context)
+/// The element types of the column with the tensors: one, or that of every variant.
+/// Empty if the column has anything else.
+using ElementTypes = VectorWithMemoryTracking<TypeIndex>;
+
+ElementTypes getElementTypes(const IDataType & type)
+{
+    DataTypes types;
+    if (const auto * variant = typeid_cast<const DataTypeVariant *>(&type))
+        types = variant->getVariants();
+    else
+        types = {type.getPtr()};
+
+    ElementTypes result;
+    for (const auto & tensor_type : types)
+    {
+        const auto element_type = tryGetElementTypeOfDynamicTensor(*tensor_type);
+        if (!element_type)
+            return {};
+        result.push_back(*element_type);
+    }
+    return result;
+}
+
+/// Refers to the data of the column.
+TensorWeights::Weight getWeight(const IColumn & column, size_t row, TypeIndex element_type)
+{
+    const auto & tuple = assert_cast<const ColumnTuple &>(column);
+    const auto & shapes = assert_cast<const ColumnArray &>(tuple.getColumn(0));
+    const auto & elements = assert_cast<const ColumnArray &>(tuple.getColumn(1));
+    const size_t element_bytes = elements.getData().sizeOfValueIfFixed();
+    const size_t shape_begin = shapes.getOffsets()[ssize_t(row) - 1];
+    const size_t elements_begin = elements.getOffsets()[ssize_t(row) - 1];
+    return {
+        .element_type = element_type,
+        .shape = assert_cast<const ColumnUInt64 &>(shapes.getData()).getData().data() + shape_begin,
+        .rank = shapes.getOffsets()[row] - shape_begin,
+        .data = elements.getData().getRawData().data() + elements_begin * element_bytes,
+        .byte_len = (elements.getOffsets()[row] - elements_begin) * element_bytes};
+}
+
+TensorWeights loadWeights(const StorageID & table_id, const ElementTypes & element_types, const ContextPtr & context)
 {
     /// The access has been checked. The settings of the user, for example, a limit, must not affect what other queries get from the cache.
     auto load_context = Context::createCopy(context->getGlobalContext());
@@ -129,23 +171,22 @@ TensorWeights loadWeights(const StorageID & table_id, TypeIndex element_type, co
             }
             result.allocated_bytes += column->allocatedBytes();
 
-            const auto & tuple = assert_cast<const ColumnTuple &>(*column);
-            const auto & shapes = assert_cast<const ColumnArray &>(tuple.getColumn(0));
-            const auto & elements = assert_cast<const ColumnArray &>(tuple.getColumn(1));
-            const auto & dimensions = assert_cast<const ColumnUInt64 &>(shapes.getData()).getData();
-            const auto data = elements.getData().getRawData();
-            const size_t element_bytes = elements.getData().sizeOfValueIfFixed();
-
+            const auto * variants = typeid_cast<const ColumnVariant *>(column.get());
             for (size_t row = 0; row < column->size(); ++row)
             {
-                const size_t shape_begin = shapes.getOffsets()[ssize_t(row) - 1];
-                const size_t elements_begin = elements.getOffsets()[ssize_t(row) - 1];
-                weights.emplace_back(positions->getUInt(row), TensorWeights::Weight{
-                    .element_type = element_type,
-                    .shape = dimensions.data() + shape_begin,
-                    .rank = shapes.getOffsets()[row] - shape_begin,
-                    .data = data.data() + elements_begin * element_bytes,
-                    .byte_len = (elements.getOffsets()[row] - elements_begin) * element_bytes});
+                const UInt64 position = positions->getUInt(row);
+                if (!variants)
+                {
+                    weights.emplace_back(position, getWeight(*column, row, element_types.at(0)));
+                    continue;
+                }
+                const auto discriminator = variants->globalDiscriminatorAt(row);
+                if (discriminator == ColumnVariant::NULL_DISCRIMINATOR)
+                    throw Exception(
+                        ErrorCodes::BAD_ARGUMENTS, "The tensor at the position {} in the table {} with weights is NULL",
+                        position, table_id.getNameForLogs());
+                weights.emplace_back(position, getWeight(
+                    variants->getVariantByGlobalDiscriminator(discriminator), variants->offsetAt(row), element_types.at(discriminator)));
             }
             result.columns.push_back(std::move(column));
         }
@@ -205,10 +246,10 @@ TensorWeightsPtr getTensorWeights(const StorageID & table_id, const ContextPtr &
             storage_id.getNameForLogs(), position_type->getName());
 
     const auto tensor_type = columns.getPhysical("tensor").type;
-    const auto element_type = tryGetElementTypeOfDynamicTensor(*tensor_type);
-    if (!element_type)
+    const auto element_types = getElementTypes(*tensor_type);
+    if (element_types.empty())
         throw Exception(
-            ErrorCodes::BAD_ARGUMENTS, "The column `tensor` of the table {} with weights must be a Tensor without a shape, got {}",
+            ErrorCodes::BAD_ARGUMENTS, "The column `tensor` of the table {} with weights must be a Tensor without a shape or a Variant of them, got {}",
             storage_id.getNameForLogs(), tensor_type->getName());
 
     const auto cache = context->getTensorWeightCache();
@@ -222,7 +263,7 @@ TensorWeightsPtr getTensorWeights(const StorageID & table_id, const ContextPtr &
         {
             /// Freed under it too, see `makeServerOwned`.
             ServerOwnedMemoryScope weights_not_charged_to_the_query;
-            return makeServerOwned<TensorWeights>(loadWeights(storage_id, *element_type, context));
+            return makeServerOwned<TensorWeights>(loadWeights(storage_id, element_types, context));
         };
 
         TensorWeightsPtr weights;

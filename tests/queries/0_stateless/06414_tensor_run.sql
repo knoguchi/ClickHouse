@@ -84,6 +84,46 @@ FROM system.query_log
 WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment IN ('06414_cached', '06414_changed')
 ORDER BY log_comment;
 
+SELECT 'Weights of 8-bit numbers';
+CREATE TABLE weights_int8 (position UInt32, tensor Variant(Tensor(Float32), Tensor(Int8))) ENGINE = MergeTree ORDER BY position SETTINGS allow_suspicious_variant_types = 1;
+INSERT INTO weights_int8 SELECT 0, ([2, 3], [1, 2, 3, -128, 127, 0])::Tensor(Int8);
+INSERT INTO weights_int8 SELECT 1, ([3], [1, 0.5, 2])::Tensor(Float32);
+SELECT tensor_run('tensor-graph 1
+input Int8 shared fixed 2 3
+input Float32 shared fixed 3
+input Float32 per_row unknown
+matmul 2 0
+mul 3 1
+transpose 0 1 0
+output 4 5', 'weights_int8', ([2], [2, 1])::Tensor(Float32)) AS y, toTypeName(y);
+DROP TABLE weights_int8;
+-- The scale is 1 in the first column and 2 in the second one, and the numbers are 0, 1, ..., 31.
+CREATE TABLE weights_q8 (position UInt32, tensor Variant(Tensor(Float32), Tensor(Q8_0))) ENGINE = MergeTree ORDER BY position SETTINGS allow_suspicious_variant_types = 1;
+INSERT INTO weights_q8 SELECT 1, ([2], [10, 20])::Tensor(Float32);
+INSERT INTO weights_q8 SELECT 0, ([32, 2], arrayConcat([0, 60], range(32), [0, 64], range(32)))::Tensor(Q8_0);
+CREATE VIEW result_q8 AS
+SELECT tensor_run('tensor-graph 1
+input Float32 per_row unknown
+input UInt32 per_row unknown
+input Q8_0 shared fixed 32 2
+input Float32 shared fixed 2
+matmul 0 2
+add 4 3
+gather 2 1 1
+dequantize 6
+output 5 6 7', 'weights_q8', ([32], arrayMap(i -> i = 3, range(32)))::Tensor(Float32), ([1], [1])::Tensor(UInt32)) AS y;
+SELECT y.1, y.2, y.3, toTypeName(y) FROM result_q8 FORMAT Vertical;
+SELECT tensor_run('tensor-graph 1
+input Q8_0 per_row unknown
+input Q8_0 shared fixed 32 2
+input Float32 shared fixed 2
+dequantize 0
+output 3', 'weights_q8', ([32, 1], range(33))::Tensor(Q8_0)); -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+INSERT INTO weights_q8 VALUES (2, NULL);
+SELECT * FROM result_q8; -- { serverError BAD_ARGUMENTS }
+DROP VIEW result_q8;
+DROP TABLE weights_q8;
+
 SELECT 'Errors';
 SELECT tensor_run('tensor-graph 1'); -- { serverError NUMBER_OF_ARGUMENTS_DOESNT_MATCH }
 SELECT tensor_run('nonsense', 'weights'); -- { serverError BAD_ARGUMENTS }

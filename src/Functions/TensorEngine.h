@@ -5,6 +5,7 @@
 #if USE_TENSOR_ENGINE
 
 #include <Columns/TensorLayout.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <Common/Exception.h>
 
 #include <tensor_engine.h>
@@ -40,6 +41,8 @@ inline uint32_t getDType(TypeIndex element_type)
         case TypeIndex::Float32: return TE_FLOAT32;
         case TypeIndex::Float64: return TE_FLOAT64;
         case TypeIndex::UInt32: return TE_UINT32;
+        case TypeIndex::Int8: return TE_INT8;
+        case TENSOR_Q8_0: return TE_Q8_0;
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
     }
 }
@@ -51,6 +54,8 @@ inline TypeIndex getElementType(uint32_t dtype)
         case TE_FLOAT32: return TypeIndex::Float32;
         case TE_FLOAT64: return TypeIndex::Float64;
         case TE_UINT32: return TypeIndex::UInt32;
+        case TE_INT8: return TypeIndex::Int8;
+        case TE_Q8_0: return TENSOR_Q8_0;
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements from Tensor Engine: {}", dtype);
     }
 }

@@ -61,7 +61,7 @@ ORDER BY id;
 
 ## Tensors of any shape {#tensors-of-any-shape}
 
-`Tensor(element_type)` without a shape stores tensors whose shapes differ from value to value. The type of the elements can also be `UInt32`, and the dimensions can be 0.
+`Tensor(element_type)` without a shape stores tensors whose shapes differ from value to value. The type of the elements can also be `UInt32` or `Int8`, and the dimensions can be 0.
 
 It is a [Tuple](/reference/data-types/tuple) of the shape and the elements in the row-major order: `Tuple(shape Array(UInt64), data Array(element_type))`. A value is written and read as such a tuple:
 
@@ -78,6 +78,18 @@ SELECT ([2, 3], [1, 2, 3, 4, 5, 6])::Tensor(Float32) AS x, x.shape, x.data;
 That the number of the elements matches the shape is checked when the value is used in a computation.
 
 The function `tensor_run` computes a whole model with such tensors. `matmul` accepts only tensors with a shape in the type.
+
+## 8-bit matrices {#8-bit-matrices}
+
+The weights of a model can be `Tensor(Int8)`. In `tensor_run`, `matmul` multiplies `Float32` by `Int8`. A scale is a weight of its own.
+
+`Tensor(Q8_0)` stores matrices, such as the weights of a language model, in about a quarter of the size of `Float32`. It is the format `Q8_0` of llama.cpp.
+
+A block has 32 elements in 34 bytes: a `Float16` scale and 32 `Int8`. An element is the scale multiplied by its `Int8`. A block is a part of a column of the matrix, and the columns follow each other, so the number of rows must be a multiple of 32.
+
+The type is a Tuple `Tuple(shape Array(UInt64), data Array(UInt8))`, where `shape` counts elements and `data` has the bytes of the blocks.
+
+Only `tensor_run` computes with this type.
 
 ## Limitations {#limitations}
 

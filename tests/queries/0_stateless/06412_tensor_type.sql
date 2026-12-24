@@ -121,6 +121,9 @@ INSERT INTO tensors_of_any_shape (id) VALUES (4);
 SELECT *, toTypeName(x) FROM tensors_of_any_shape ORDER BY id;
 SELECT id FROM tensors_of_any_shape WHERE x.shape = [1, 1];
 DROP TABLE tensors_of_any_shape;
+SELECT ([32, 1], arrayMap(i -> i, range(34)))::Tensor(Q8_0) AS x, toTypeName(x), toTypeName(x.data);
+SELECT CAST(([32, 1], []) AS Tensor(Q8_0, [32, 1])); -- { serverError BAD_ARGUMENTS }
+SELECT CAST(([1], [1]) AS Tensor(UInt8)); -- { serverError BAD_ARGUMENTS }
 SELECT CAST(([1], [1]) AS Tensor(String)); -- { serverError BAD_ARGUMENTS }
 SELECT CAST(([1], [1]) AS Tensor(Float32)) SETTINGS allow_experimental_tensor_type = 0; -- { serverError ILLEGAL_COLUMN }
 CREATE TABLE tensors_of_any_shape (x Array(Tensor(Float32))) ENGINE = Memory SETTINGS allow_experimental_tensor_type = 0; -- { serverError ILLEGAL_COLUMN }
