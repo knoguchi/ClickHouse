@@ -5000,6 +5000,8 @@ version = "0.3.0"
 dependencies = [
  "cudarc",
  "tensor-engine-core",
+ "tensor-engine-ir",
+ "tensor-engine-runtime",
 ]
 
 [[package]]

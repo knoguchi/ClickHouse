@@ -30,7 +30,7 @@ WITH (SELECT weights FROM model WHERE version = 1) AS w, (SELECT bias FROM model
 SELECT count() FROM inference_data WHERE NOT ignore(softmax(matmul(features, w) + b)) SETTINGS max_threads = 1, log_comment = '06415_separate', fuse_tensor_functions = 0;
 SYSTEM FLUSH LOGS query_log;
 SELECT log_comment, ProfileEvents['FunctionExecute'] - min(ProfileEvents['FunctionExecute']) OVER () AS additional_functions
-FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE '06415_%' ORDER BY log_comment;
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment IN ('06415_fused', '06415_separate') ORDER BY log_comment;
 
 SELECT 'The same results with and without a graph';
 CREATE TABLE numbers_table (a Tensor(Float32, [4]), b Nullable(Tensor(Float32, [4])), m Tensor(Float32, [4, 4]), f Float64, i Int32, n Nullable(UInt8)) ENGINE = Memory;
