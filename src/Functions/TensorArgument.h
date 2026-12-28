@@ -64,7 +64,8 @@ struct TensorArgument
             .data = tensors->getData().getRawData().data() + first * value_bytes,
             .byte_len = (is_one_tensor ? 1 : end - begin) * value_bytes,
             .rows = end - begin,
-            .is_constant = is_one_tensor};
+            .is_constant = is_one_tensor,
+            .cache_key = nullptr};
     }
 };
 

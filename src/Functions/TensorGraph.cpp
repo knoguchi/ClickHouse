@@ -170,7 +170,8 @@ private:
                 .data = column.getRawData().data() + (column_const ? 0 : begin * number_bytes),
                 .byte_len = (column_const ? 1 : end - begin) * number_bytes,
                 .rows = end - begin,
-                .is_constant = column_const != nullptr};
+                .is_constant = column_const != nullptr,
+                .cache_key = nullptr};
         }
     };
 

@@ -80,7 +80,7 @@ public:
     Model(std::string_view graph, TensorWeightsPtr weights_)
         : weights(std::move(weights_))
     {
-        VectorWithMemoryTracking<te_weight> model_weights;
+        VectorWithMemoryTracking<te_shared> model_weights;
         model_weights.reserve(weights->weights.size());
         for (const auto & weight : weights->weights)
             model_weights.push_back({
@@ -169,7 +169,7 @@ public:
     {
         const size_t first = is_constant ? 0 : begin;
         const size_t rows = is_constant ? 1 : end - begin;
-        te_batch batch{.descriptor = {}, .data = nullptr, .byte_len = 0, .rows = end - begin, .is_constant = is_constant};
+        te_batch batch{.descriptor = {}, .data = nullptr, .byte_len = 0, .rows = end - begin, .is_constant = is_constant, .cache_key = nullptr};
         if (layout)
         {
             batch.descriptor = TensorEngine::makeDescriptor(*layout);
@@ -497,7 +497,7 @@ REGISTER_FUNCTION(TensorRun)
     FunctionDocumentation::Description description = R"(
 Computes a graph of tensor operations, for example, a machine learning model, in every row.
 
-The graph is an S-expression in the text format of Tensor Engine, which is described in its [guide](https://github.com/knoguchi/tensor-engine/blob/v0.2.0/tensor-engine-ir/docs/graph-language.md).
+The graph is an S-expression in the text format of Tensor Engine, which is described in its [guide](https://github.com/knoguchi/tensor-engine/blob/7238a72/tensor-engine-ir/docs/graph-language.md).
 Its shared inputs, the weights, are read from a table. The other inputs are the arguments of the function.
 
 The table with the weights must have an engine of the `MergeTree` family and the following columns:
