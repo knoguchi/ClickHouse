@@ -399,9 +399,6 @@ public:
     static FunctionOverloadResolverPtr create(ContextPtr context_)
     {
         TensorEngine::checkVersion();
-        /// Once per process: the device with its cached weights is shared by all queries.
-        static const bool gpu_in_use = (TensorEngine::useGPU(0), true);
-        (void)gpu_in_use;
         return std::make_unique<TensorRunOverloadResolver>(std::move(context_));
     }
 
