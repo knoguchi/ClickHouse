@@ -7,6 +7,11 @@
 #include <Functions/FunctionFactory.h>
 #include <Functions/IFunction.h>
 #include <Common/assert_cast.h>
+#include <array>
+#include <cstring>
+#include <atomic>
+#include <mutex>
+#include <unordered_map>
 
 
 namespace DB
@@ -21,6 +26,10 @@ namespace ErrorCodes
 namespace
 {
 
+/// The identities of the constants that the GPU keeps copies of. They are unique in the process, since the GPU keeps
+/// its copies for the whole process.
+std::atomic<UInt64> last_constant_identity{0};
+
 /// `matmul(lhs, rhs)` multiplies, in every row, the tensor `lhs` by the matrix `rhs`.
 /// The types and the shapes are checked, and the product is computed, by Tensor Engine (see `tensor_engine.h`).
 class FunctionMatmul final : public IFunction
@@ -32,6 +41,13 @@ public:
     {
         TensorEngine::checkVersion();
         return std::make_shared<FunctionMatmul>();
+    }
+
+    ~FunctionMatmul() override
+    {
+        /// The GPU copies are needed only by the query of this function, so they are dropped with the function.
+        for (const auto & [column, identity] : identities)
+            TensorEngine::forgetConstant(identity.second.data());
     }
 
     String getName() const override { return name; }
@@ -85,7 +101,11 @@ public:
         {
             const size_t end = std::min(lhs.findRangeEnd(begin, input_rows_count), rhs.findRangeEnd(begin, input_rows_count));
             const te_batch lhs_batch = lhs.makeBatch(begin, end);
-            const te_batch rhs_batch = rhs.makeBatch(begin, end);
+            te_batch rhs_batch = rhs.makeBatch(begin, end);
+            /// A constant that many rows use gets an identity, so that the GPU keeps its copy for the products of the query.
+            /// A constant of one row is not kept, since its copy would not be used again.
+            if (rhs.is_constant && end - begin > 1)
+                rhs_batch.cache_key = constantIdentity(*arguments[1].column).data();
             const te_batch_output output{
                 .descriptor = TensorEngine::makeDescriptor(*result_layout),
                 .data = chars.data() + begin * result_layout->value_bytes,
@@ -99,6 +119,27 @@ public:
     }
 
 private:
+    /// The identity of the constant column `column` (see `TensorArgument::is_constant`). It is kept until the function is destroyed, and the map keeps the
+    /// column, so that no other column gets its address while the identity is in use.
+    const std::array<uint8_t, 16> & constantIdentity(const IColumn & column) const
+    {
+        const auto & constant = assert_cast<const ColumnConst &>(column);
+        const std::lock_guard lock(identities_mutex);
+        auto [it, inserted] = identities.try_emplace(constant.getDataColumnPtr().get());
+        if (inserted)
+        {
+            it->second.first = constant.getDataColumnPtr();
+            it->second.second = {};
+            const UInt64 number = ++last_constant_identity;
+            std::memcpy(it->second.second.data(), &number, sizeof(number));
+        }
+        return it->second.second;
+    }
+
+    /// The identities by the data column of the constants. Guarded by `identities_mutex`, since the function is used by all threads of the query.
+    mutable std::mutex identities_mutex;
+    mutable std::unordered_map<const IColumn *, std::pair<ColumnPtr, std::array<uint8_t, 16>>> identities;
+
     static te_matmul_result resolve(const TensorLayout & lhs, const TensorLayout & rhs, size_t rows)
     {
         const te_descriptor lhs_descriptor = TensorEngine::makeDescriptor(lhs);

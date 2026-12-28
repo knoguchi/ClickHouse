@@ -80,7 +80,7 @@ public:
     Model(std::string_view graph, TensorWeightsPtr weights_)
         : weights(std::move(weights_))
     {
-        VectorWithMemoryTracking<te_weight> model_weights;
+        VectorWithMemoryTracking<te_shared> model_weights;
         model_weights.reserve(weights->weights.size());
         for (const auto & weight : weights->weights)
             model_weights.push_back({
@@ -169,7 +169,7 @@ public:
     {
         const size_t first = is_constant ? 0 : begin;
         const size_t rows = is_constant ? 1 : end - begin;
-        te_batch batch{.descriptor = {}, .data = nullptr, .byte_len = 0, .rows = end - begin, .is_constant = is_constant};
+        te_batch batch{.descriptor = {}, .data = nullptr, .byte_len = 0, .rows = end - begin, .is_constant = is_constant, .cache_key = nullptr};
         if (layout)
         {
             batch.descriptor = TensorEngine::makeDescriptor(*layout);
@@ -399,6 +399,9 @@ public:
     static FunctionOverloadResolverPtr create(ContextPtr context_)
     {
         TensorEngine::checkVersion();
+        /// Once per process: the device with its cached weights is shared by all queries.
+        static const bool gpu_in_use = (TensorEngine::useGPU(0), true);
+        (void)gpu_in_use;
         return std::make_unique<TensorRunOverloadResolver>(std::move(context_));
     }
 

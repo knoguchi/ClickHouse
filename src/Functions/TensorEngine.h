@@ -7,6 +7,7 @@
 #include <Columns/TensorLayout.h>
 #include <DataTypes/DataTypeTensor.h>
 #include <Common/Exception.h>
+#include <Common/logger_useful.h>
 
 #include <tensor_engine.h>
 
@@ -66,6 +67,41 @@ inline te_descriptor makeDescriptor(const TensorLayout & layout)
         .dtype = getDType(layout.element_type),
         .rank = static_cast<uint32_t>(layout.getRank()),
         .shape = layout.shape.data()};
+}
+
+/// Drops the device copy of the constant with the 16-byte `identity`, see `te_forget_constant`. It does not throw, since
+/// it is called from destructors.
+inline void forgetConstant(const uint8_t * identity)
+{
+    te_error error{};
+    if (te_forget_constant(identity, &error) != TE_OK)
+        LOG_WARNING(getLogger("TensorEngine"), "Cannot drop a constant from the GPU: {}", std::string_view(error.message));
+}
+
+/// Runs the direct products with constant inputs on `cu_stream`, a stream of the primary context of the device, which
+/// stays owned by the caller until `releaseGPU`. See `te_gpu_set_stream`.
+inline void useGPUStream(void * cu_stream)
+{
+    te_error error{};
+    if (te_gpu_set_stream(0, cu_stream, &error) == TE_OK)
+        return;
+    LOG_WARNING(getLogger("TensorEngine"), "Cannot use the GPU stream, the products with constant inputs run on the CPU: {}", std::string_view(error.message));
+}
+
+/// Stops the use of the GPU: the products run on the CPU, and the device, with its cached weights, is dropped.
+inline void releaseGPU()
+{
+    te_gpu_set_device(-1, nullptr);
+}
+
+/// Uses the CUDA device `index` for the direct products with constant inputs. If the device cannot be used,
+/// for example because there is no CUDA device, the products run on the CPU.
+inline void useGPU(int32_t index)
+{
+    te_error error{};
+    if (te_gpu_set_device(index, &error) == TE_OK)
+        return;
+    LOG_WARNING(getLogger("TensorEngine"), "Cannot use the GPU, the products with constant inputs run on the CPU: {}", std::string_view(error.message));
 }
 
 /// `mismatch_error_code` is for the arguments whose element types or shapes do not fit.
