@@ -16,11 +16,15 @@
 #include <Functions/FunctionFactory.h>
 #include <Functions/IFunction.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ProcessList.h>
 #include <Interpreters/TensorWeightCache.h>
+#include <Common/CurrentThread.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/assert_cast.h>
 
 #include <algorithm>
+#include <exception>
+#include <memory>
 #include <span>
 
 #include <fmt/ranges.h>
@@ -41,6 +45,7 @@ namespace ErrorCodes
     extern const int NUMBER_OF_ARGUMENTS_DOESNT_MATCH;
     extern const int SIZES_OF_ARRAYS_DONT_MATCH;
     extern const int SUPPORT_IS_DISABLED;
+    extern const int TIMEOUT_EXCEEDED;
 }
 
 namespace
@@ -109,6 +114,51 @@ private:
 };
 
 using ModelPtr = std::shared_ptr<const Model>;
+
+struct TensorDeleter
+{
+    void operator()(te_tensor * tensor) const { te_tensor_release(tensor); }
+};
+using TensorPtr = std::unique_ptr<te_tensor, TensorDeleter>;
+
+/// Lets a query be cancelled between the steps of a loop.
+class CancellationCheck
+{
+public:
+    CancellationCheck()
+    {
+        if (auto query_context = CurrentThread::tryGetQueryContext())
+            query_status = query_context->getProcessListElementSafe();
+    }
+
+    /// Is called by Tensor Engine, so it must not throw.
+    static int32_t isCancelled(void * context) noexcept
+    {
+        auto & self = *static_cast<CancellationCheck *>(context);
+        try
+        {
+            /// Returns false if `timeout_overflow_mode` is `break`. A part of the result would be a wrong one.
+            if (self.query_status && !self.query_status->checkTimeLimit())
+                throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Timeout exceeded in function {}", function_name);
+            return 0;
+        }
+        catch (...)
+        {
+            self.exception = std::current_exception();
+            return 1;
+        }
+    }
+
+    void rethrowIfCancelled() const
+    {
+        if (exception)
+            std::rethrow_exception(exception);
+    }
+
+private:
+    QueryStatusPtr query_status;
+    std::exception_ptr exception;
+};
 
 /// The tensors of an argument. The batches refer to the data of the column.
 class Input
@@ -326,6 +376,13 @@ public:
         VectorWithMemoryTracking<te_model_result> results(outputs.size());
         VectorWithMemoryTracking<te_batch_output> output_batches(outputs.size());
 
+        if (te_model_has_loop(model->get()))
+        {
+            for (size_t row = 0; row < input_rows_count; ++row)
+                executeLoop(inputs, outputs, row, row + 1 == input_rows_count);
+            return finish(outputs);
+        }
+
         /// The rows with the same shapes are computed at once.
         for (size_t begin = 0; begin < input_rows_count;)
         {
@@ -350,13 +407,56 @@ public:
             begin = end;
         }
 
+        return finish(outputs);
+    }
+
+private:
+    static ColumnPtr finish(VectorWithMemoryTracking<Output> & outputs)
+    {
         Columns columns;
         for (auto & output : outputs)
             columns.push_back(output.finish());
         return ColumnTuple::create(std::move(columns));
     }
 
-private:
+    /// The sizes of the results are known only after the loop. The values that go from step to step stay in Tensor Engine.
+    void executeLoop(
+        const VectorWithMemoryTracking<Input> & inputs, VectorWithMemoryTracking<Output> & outputs, size_t row, bool is_last) const
+    {
+        te_error error;
+        VectorWithMemoryTracking<TensorPtr> tensors;
+        VectorWithMemoryTracking<const te_tensor *> arguments;
+        tensors.reserve(inputs.size());
+        for (const auto & input : inputs)
+        {
+            /// Checks the shape.
+            input.findRangeEnd(row, row + 1);
+            const te_batch batch = input.makeBatch(row, row + 1);
+            te_tensor * tensor = nullptr;
+            checkError(te_tensor_create(&batch, &tensor, &error), error);
+            tensors.emplace_back(tensor);
+            arguments.push_back(tensor);
+        }
+
+        VectorWithMemoryTracking<te_tensor *> results(outputs.size());
+        VectorWithMemoryTracking<TensorPtr> owned_results(outputs.size());
+        CancellationCheck check;
+        const int32_t code = te_model_run(
+            model->get(), arguments.data(), arguments.size(), results.data(), results.size(),
+            CancellationCheck::isCancelled, &check, &error);
+        check.rethrowIfCancelled();
+        checkError(code, error);
+
+        for (size_t i = 0; i < results.size(); ++i)
+            owned_results[i].reset(results[i]);
+        for (size_t i = 0; i < outputs.size(); ++i)
+        {
+            const te_model_result type = te_tensor_type(results[i]);
+            const te_batch_output batch = outputs[i].append(type, 1, is_last);
+            checkError(te_tensor_read(results[i], batch.data, batch.byte_len, &error), error);
+        }
+    }
+
     const ModelPtr model;
 };
 
@@ -497,8 +597,11 @@ REGISTER_FUNCTION(TensorRun)
     FunctionDocumentation::Description description = R"(
 Computes a graph of tensor operations, for example, a machine learning model, in every row.
 
-The graph is an S-expression in the text format of Tensor Engine, which is described in its [guide](https://github.com/knoguchi/tensor-engine/blob/7238a72/tensor-engine-ir/docs/graph-language.md).
+The graph is an S-expression in the text format of Tensor Engine, which is described in its [guide](https://github.com/knoguchi/tensor-engine/blob/e69f298/tensor-engine-ir/docs/graph-language.md).
 Its shared inputs, the weights, are read from a table. The other inputs are the arguments of the function.
+
+A graph can have a loop, for example, to generate text token by token. The values that go from step to step stay in Tensor Engine,
+and on a GPU they stay in its memory. The number of steps can depend on the data, so every row is computed on its own.
 
 The table with the weights must have an engine of the `MergeTree` family and the following columns:
 - `position` – an unsigned integer, the number of the shared input: 0, 1, and so on.
