@@ -155,6 +155,10 @@ if (TARGET ch_contrib::pocketfft)
     list (APPEND PRIVATE_LIBS ch_contrib::pocketfft)
 endif()
 
+if (TARGET ch_rust::tensor_engine)
+    list (APPEND PRIVATE_LIBS ch_rust::tensor_engine)
+endif()
+
 add_subdirectory(GatherUtils)
 list (APPEND PRIVATE_LIBS clickhouse_functions_gatherutils)
 

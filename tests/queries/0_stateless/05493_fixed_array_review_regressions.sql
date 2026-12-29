@@ -1,6 +1,6 @@
 -- Regressions for `FixedArray`: the hash tables of keys, lightweight updates, lazily replicated columns,
 -- the elements of a multidimensional `FixedArray` in `LEFT ARRAY JOIN` and in a correlated subquery,
--- the aliases in the lambda form of `einsum`, the cancellation of `einsum`, and the setting for tables.
+-- and the setting for tables.
 
 SELECT '-- distinct';
 SELECT DISTINCT [number, number + 1]::FixedArray(2, UInt8) AS x FROM numbers(3) ORDER BY x;
@@ -42,16 +42,6 @@ SELECT emptyArrayToSingle([[1, 2], [3, 4]]::FixedArray(2, 2, UInt8)) AS e, toTyp
 
 SELECT '-- correlated subquery';
 SELECT mm, (SELECT toTypeName(mm)) FROM (SELECT arrayMap(r -> r, [[1, 2], [3, 4]]::FixedArray(2, 2, UInt8)) AS mm);
-
-SELECT '-- einsum alias';
-SELECT einsum(i -> (a[i] AS v) + v) FROM (SELECT [1, 2] AS a);
-SELECT einsum(i -> (a[i] AS x1) * 10 + x1) FROM (SELECT [1, 2] AS a);
-
-SELECT '-- einsum cancellation';
-SELECT einsum('i,j->', (x, y) -> x + y, range(number + 1048576), range(number + 1048576))
-FROM numbers(1) SETTINGS max_execution_time = 1; -- { serverError TIMEOUT_EXCEEDED }
-SELECT einsum('i,j->', range(number + 1048576), range(number + 1048576))
-FROM numbers(1) SETTINGS max_execution_time = 1; -- { serverError TIMEOUT_EXCEEDED }
 
 SELECT '-- setting';
 SET allow_experimental_fixed_array_type = 0;

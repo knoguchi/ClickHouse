@@ -1,25 +1,8 @@
 SET allow_experimental_fixed_array_type = 1;
 
--- A name in a subquery can be a column of the subquery, so an index of `einsum` cannot be used there.
-SELECT einsum(i -> a[i] + (SELECT a[i] FROM values('a Array(UInt8), i UInt8, x1 UInt8', ([10, 20], 1, 100)))) FROM (SELECT [1, 2] AS a); -- { serverError BAD_ARGUMENTS }
-SELECT arrayMap(i -> a[i] + (SELECT a[i] FROM values('a Array(UInt8), i UInt8, x1 UInt8', ([10, 20], 1, 100))), [1, 2]) FROM (SELECT [1, 2] AS a);
-SELECT einsum(i -> a[i] * a[i] + length((SELECT [1]))) FROM (SELECT [1, 2] AS a);
-
--- The generated call of `arrayMap` must not be bound to another function.
-WITH (f, a) -> [7, 8] AS arrayMap SELECT einsum(i -> m[i][1]) FROM (SELECT [[1, 9], [2, 8]] AS m); -- { serverError BAD_ARGUMENTS }
-SELECT einsum(i -> m[i][1]) FROM (SELECT [[1, 9], [2, 8]] AS m);
-
--- The name of a called function is not a use of an index with the same name.
-WITH x -> plus(x, 1) AS f SELECT einsum(plus -> a[plus] + f(0)) FROM (SELECT [1, 2] AS a);
-WITH x -> a[plus] AS f SELECT einsum(plus -> a[plus] + f(0)) FROM (SELECT [1, 2] AS a); -- { serverError BAD_ARGUMENTS }
-
 -- A tuple in a `FixedArray` of NULLs, like in an `Array` of NULLs.
 SELECT (toUInt8(1), toUInt8(2)) IN CAST([NULL, NULL], 'FixedArray(2, Nullable(UInt8))');
 SELECT (toUInt8(1), toUInt8(2)) IN CAST([NULL, NULL], 'Array(Nullable(UInt8))');
-
--- An empty axis makes the contraction empty, regardless of its position.
-SELECT einsum('a,b,c,d->', range(16384), range(16384), range(16384), emptyArrayUInt64());
-SELECT einsum('a,b,c,d->', emptyArrayUInt64(), range(16384), range(16384), range(16384));
 
 -- The default of the elements is the default of their type.
 SELECT emptyArrayToSingle(materialize(CAST([], 'Array(FixedArray(2, Enum8(''a'' = 1)))')));

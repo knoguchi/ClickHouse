@@ -49,6 +49,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "_ch_rust_tensor_engine"
+version = "0.1.0"
+dependencies = [
+ "tensor-engine",
+]
+
+[[package]]
 name = "_ch_rust_vortex"
 version = "0.1.0"
 dependencies = [
@@ -83,6 +90,7 @@ dependencies = [
  "_ch_rust_pco",
  "_ch_rust_polyglot",
  "_ch_rust_prql",
+ "_ch_rust_tensor_engine",
  "_ch_rust_vortex",
  "_ch_rust_wasmtime",
 ]
@@ -4943,6 +4951,43 @@ dependencies = [
  "once_cell",
  "rustix 1.1.6",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "tensor-engine"
+version = "0.3.0"
+dependencies = [
+ "tensor-engine-core",
+ "tensor-engine-cpu",
+ "tensor-engine-ir",
+ "tensor-engine-runtime",
+]
+
+[[package]]
+name = "tensor-engine-core"
+version = "0.3.0"
+
+[[package]]
+name = "tensor-engine-cpu"
+version = "0.3.0"
+dependencies = [
+ "tensor-engine-core",
+]
+
+[[package]]
+name = "tensor-engine-ir"
+version = "0.3.0"
+dependencies = [
+ "tensor-engine-core",
+]
+
+[[package]]
+name = "tensor-engine-runtime"
+version = "0.3.0"
+dependencies = [
+ "tensor-engine-core",
+ "tensor-engine-cpu",
+ "tensor-engine-ir",
 ]
 
 [[package]]
