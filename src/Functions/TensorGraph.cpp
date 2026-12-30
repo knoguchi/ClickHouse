@@ -23,6 +23,7 @@
 #include <fmt/ranges.h>
 
 #include <algorithm>
+#include <cmath>
 #include <mutex>
 #include <optional>
 
@@ -195,7 +196,6 @@ public:
         return result;
     }
 
-private:
     /// In the graph, it is a tensor of the shape `[1]`.
     bool hasNumberAsResult() const { return operations.back().einsum && operations.back().einsum->spec.output.empty(); }
 
@@ -228,6 +228,7 @@ private:
     struct Model
     {
         te_model * model = nullptr;
+        String text;
         /// For each argument, `Argument::shared`. The model refers to the data.
         Columns shared;
         VectorWithMemoryTracking<EinsumGraph::Diagonal> diagonals;
@@ -244,7 +245,7 @@ private:
                         .data = argument.tensor->data.data(),
                         .byte_len = argument.tensor->layout->value_bytes});
             }
-            const String text = function.formatGraph(element_type, arguments, diagonals);
+            text = function.formatGraph(element_type, arguments, diagonals);
             VectorWithMemoryTracking<UInt64> diagonal_sizes;
             diagonal_sizes.reserve(diagonals.size());
             for (const auto & diagonal : diagonals)
@@ -265,6 +266,7 @@ private:
         Model & operator=(const Model &) = delete;
     };
 
+private:
     using ModelPtr = std::shared_ptr<const Model>;
 
     /// The blocks of a query share the models, since Tensor Engine keeps what it prepares for the shared tensors, also on the GPU.
@@ -334,6 +336,7 @@ private:
         return fmt::format("(graph {} (let* ({}) (output {})))", declarations, bindings, values.back());
     }
 
+public:
     static te_descriptor makeNumberDescriptor(TypeIndex element_type)
     {
         return {.dtype = TensorEngine::getDType(element_type), .rank = 0, .shape = nullptr};
@@ -344,6 +347,7 @@ private:
         TensorEngine::checkError(code, error, name, ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
     }
 
+private:
     const String name;
     const size_t num_arguments;
     const TensorOperations operations;
@@ -485,6 +489,150 @@ FunctionBasePtr createTensorGraphFunction(TensorOperations operations, const Col
     TensorEngine::checkVersion();
     return FunctionToOverloadResolverAdaptor(std::make_shared<FunctionTensorGraph>("tensorGraph", arguments.size(), std::move(operations)))
         .build(arguments);
+}
+
+struct TensorGraphOnGPU::Impl
+{
+    FunctionTensorGraph function;
+    FunctionTensorGraph::Model model;
+    /// Of the arguments that are not constant. Null for numbers.
+    VectorWithMemoryTracking<TensorLayoutPtr> layouts;
+    TensorLayoutPtr result;
+    size_t num_operations;
+
+    Impl(TensorOperations operations, const VectorWithMemoryTracking<FunctionTensorGraph::Argument> & arguments, VectorWithMemoryTracking<TensorLayoutPtr> layouts_, size_t num_operations_)
+        : function("tensorGraph", arguments.size(), std::move(operations))
+        , model(function, TypeIndex::Float32, arguments)
+        , layouts(std::move(layouts_))
+        , num_operations(num_operations_)
+    {
+    }
+
+    te_descriptor makeDescriptor(size_t i) const
+    {
+        return layouts[i] ? TensorEngine::makeDescriptor(*layouts[i]) : FunctionTensorGraph::makeNumberDescriptor(TypeIndex::Float32);
+    }
+};
+
+TensorGraphOnGPU::TensorGraphOnGPU(std::unique_ptr<const Impl> impl_) : impl(std::move(impl_)) { }
+
+TensorGraphOnGPU::~TensorGraphOnGPU() = default;
+
+std::shared_ptr<const TensorGraphOnGPU>
+TensorGraphOnGPU::tryCreate(const TensorOperations & operations, const ColumnsWithTypeAndName & arguments)
+{
+    if (!TensorEngine::shares_gpu)
+        return nullptr;
+    TensorEngine::checkVersion();
+
+    /// The constant numbers become operations, before the others.
+    TensorOperations scalars;
+    VectorWithMemoryTracking<std::pair<bool, size_t>> positions;
+    VectorWithMemoryTracking<FunctionTensorGraph::Argument> inputs;
+    VectorWithMemoryTracking<TensorLayoutPtr> layouts;
+    DataTypes types;
+    for (const auto & argument : arguments)
+    {
+        const auto * constant = argument.column ? typeid_cast<const ColumnConst *>(argument.column.get()) : nullptr;
+        if (argument.column && !constant)
+            return nullptr;
+        const auto layout = isTensorType(argument.type) ? tryGetTensorLayout(argument.type) : nullptr;
+        if (layout ? layout->element_type != TypeIndex::Float32 : !constant && !WhichDataType(argument.type).isFloat32())
+            return nullptr;
+
+        if (constant && !layout)
+        {
+            if (!isNativeNumber(argument.type))
+                return nullptr;
+            const Float64 number = constant->getFloat64(0);
+            /// The format of graphs has no such numbers.
+            if (!std::isfinite(static_cast<Float32>(number)))
+                return nullptr;
+            positions.emplace_back(true, scalars.size());
+            scalars.push_back({.name = "scalar", .einsum = nullptr, .operands = {}, .number = number});
+            continue;
+        }
+
+        positions.emplace_back(false, inputs.size());
+        types.push_back(argument.type);
+        auto & input = inputs.emplace_back();
+        if (constant)
+        {
+            input.tensor = TensorArgument(*argument.column, layout);
+            input.shared = constant->getDataColumnPtr();
+        }
+        else
+            layouts.push_back(layout);
+    }
+    if (layouts.empty())
+        return nullptr;
+
+    TensorOperations all_operations = scalars;
+    for (auto operation : operations)
+    {
+        for (auto & operand : operation.operands)
+        {
+            if (operand >= arguments.size())
+                operand = operand - arguments.size() + inputs.size() + scalars.size();
+            else
+                operand = positions[operand].second + (positions[operand].first ? inputs.size() : 0);
+        }
+        all_operations.push_back(std::move(operation));
+    }
+
+    auto impl = std::make_unique<Impl>(std::move(all_operations), inputs, std::move(layouts), operations.size());
+    const DataTypePtr result_type = impl->function.getReturnTypeImpl(types);
+    impl->result = impl->function.hasNumberAsResult()
+        ? std::make_shared<const TensorLayout>(result_type->getTypeId(), VectorWithMemoryTracking<UInt64>{1})
+        : tryGetTensorLayout(result_type);
+
+    VectorWithMemoryTracking<te_descriptor> descriptors;
+    for (size_t i = 0; i < impl->layouts.size(); ++i)
+        descriptors.push_back(impl->makeDescriptor(i));
+    te_error error;
+    if (te_model_check_on_device(impl->model.model, descriptors.data(), descriptors.size(), &error) != TE_OK)
+    {
+        LOG_DEBUG(getLogger("TensorEngine"), "A graph is not computed on the GPU: {}: {}", std::string_view(error.message), impl->model.text);
+        return nullptr;
+    }
+    return std::shared_ptr<const TensorGraphOnGPU>(new TensorGraphOnGPU(std::move(impl)));
+}
+
+void TensorGraphOnGPU::execute(const VectorWithMemoryTracking<const char *> & arguments, char * result, size_t rows, void * cu_stream) const
+{
+    if (arguments.size() != impl->layouts.size())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A graph of tensors on the GPU has {} arguments, expected {}", arguments.size(), impl->layouts.size());
+
+    VectorWithMemoryTracking<te_batch> batches;
+    for (size_t i = 0; i < arguments.size(); ++i)
+        batches.push_back({
+            .descriptor = impl->makeDescriptor(i),
+            .data = arguments[i],
+            .byte_len = rows * (impl->layouts[i] ? impl->layouts[i]->value_bytes : sizeof(Float32)),
+            .rows = rows,
+            .is_constant = false,
+            .cache_key = nullptr});
+    const te_batch_output output{
+        .descriptor = TensorEngine::makeDescriptor(*impl->result), .data = result, .byte_len = rows * impl->result->value_bytes, .rows = rows};
+    te_error error;
+    impl->function.checkError(te_model_execute_on_device(impl->model.model, batches.data(), batches.size(), &output, 1, cu_stream, &error), error);
+}
+
+const TensorLayoutPtr & TensorGraphOnGPU::getResultLayout() const
+{
+    return impl->result;
+}
+
+size_t TensorGraphOnGPU::getNumberOfOperations() const
+{
+    return impl->num_operations;
+}
+
+bool TensorGraphOnGPU::isEqualTo(const TensorGraphOnGPU & other) const
+{
+    /// The text has the subscripts of `einsum` as operations, and the shapes of the constants. The shapes of the arguments follow from the columns.
+    return impl->model.text == other.impl->model.text && impl->model.shared == other.impl->model.shared
+        && std::ranges::equal(impl->model.diagonals, other.impl->model.diagonals, {}, &EinsumGraph::Diagonal::positions, &EinsumGraph::Diagonal::positions);
 }
 
 REGISTER_FUNCTION(TensorGraph)

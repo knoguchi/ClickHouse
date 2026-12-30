@@ -1,4 +1,4 @@
-#include <GPU/QueryPlan/GPUMatmulStep.h>
+#include <GPU/QueryPlan/GPUTensorStep.h>
 
 #if USE_GPU && USE_TENSOR_ENGINE
 
@@ -19,6 +19,7 @@
 #include <Functions/TensorArgument.h>
 #include <Functions/TensorEngine.h>
 #include <IO/Operators.h>
+#include <Interpreters/fuseTensorFunctions.h>
 #include <Processors/ISimpleTransform.h>
 #include <Processors/QueryPlan/QueryPlanFormat.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
@@ -32,6 +33,7 @@
 
 #include <algorithm>
 #include <array>
+#include <ranges>
 
 namespace DB
 {
@@ -94,12 +96,15 @@ DataTypePtr elementTypeOf(const TensorLayout & layout)
     return make_intrusive<DataTypeFloat64>();
 }
 
-Block withElements(const Block & input, const std::vector<GPUMatmul> & products)
+Block withElements(const Block & input, const GPUTensorExpressions & expressions)
 {
     Block output = input;
-    for (const auto & product : products)
+    for (const auto & product : expressions.products)
         for (const auto & element : product.elements)
             output.insert({elementTypeOf(*product.result), element.name});
+    for (const auto & graph : expressions.graphs)
+        for (const auto & element : graph.elements)
+            output.insert({elementTypeOf(*graph.graph->getResultLayout()), element.name});
     return output;
 }
 
@@ -112,20 +117,44 @@ String describe(const GPUMatmul & product)
         product.elements.size());
 }
 
-/// Multiplies the tensors of each chunk on the stream of the chunk, and adds the elements after its columns. Of a chunk a
-/// filter masked, the rows it keeps are compacted first, so that no others are multiplied.
-class GPUMatmulTransform : public ISimpleTransform
+String describe(const GPUTensorGraph & graph)
+{
+    return fmt::format(
+        "graph of {} operations on {}, {} elements of it",
+        graph.graph->getNumberOfOperations(),
+        fmt::join(graph.columns | std::views::transform(&NameAndTypePair::name), ", "),
+        graph.elements.size());
+}
+
+/// Calls `callback` with the kind and the description of each product and graph.
+void describeAll(const GPUTensorExpressions & expressions, auto && callback)
+{
+    for (const auto & product : expressions.products)
+        callback("Multiplied on the device", describe(product));
+    for (const auto & graph : expressions.graphs)
+        callback("Computed on the device", describe(graph));
+}
+
+/// Computes the products and graphs of the tensors of each chunk on the stream of the chunk, and adds the elements after its columns. Of a chunk a
+/// filter masked, the rows it keeps are compacted first, so that no others are computed.
+class GPUTensorTransform : public ISimpleTransform
 {
 public:
-    GPUMatmulTransform(const std::vector<GPUMatmul> & products_, const Block & input_header)
+    GPUTensorTransform(const GPUTensorExpressions & expressions_, const Block & input_header)
         : ISimpleTransform(gpuPortHeader(), gpuPortHeader(), /*skip_empty_chunks=*/true)
-        , products(products_)
+        , expressions(expressions_)
     {
-        for (const auto & product : products)
-            positions.push_back(positionsIn(input_header, {product.tensors.name}, "GPUMatmul").front());
+        for (const auto & product : expressions.products)
+            product_positions.push_back(positionsIn(input_header, {product.tensors.name}, "GPUTensor").front());
+        for (const auto & graph : expressions.graphs)
+        {
+            auto & positions = graph_positions.emplace_back();
+            for (const auto & column : graph.columns)
+                positions.push_back(positionsIn(input_header, {column.name}, "GPUTensor").front());
+        }
     }
 
-    String getName() const override { return "GPUMatmul"; }
+    String getName() const override { return "GPUTensor"; }
 
 protected:
     void transform(Chunk & chunk) override
@@ -141,8 +170,10 @@ protected:
             }
         }
 
-        for (size_t i = 0; i < products.size(); ++i)
-            GPU::waitOnFailure(device_batch->stream(), [&] { multiply(products[i], positions[i], *device_batch); });
+        for (size_t i = 0; i < expressions.products.size(); ++i)
+            GPU::waitOnFailure(device_batch->stream(), [&] { multiply(expressions.products[i], product_positions[i], *device_batch); });
+        for (size_t i = 0; i < expressions.graphs.size(); ++i)
+            GPU::waitOnFailure(device_batch->stream(), [&] { compute(expressions.graphs[i], graph_positions[i], *device_batch); });
         chunk = toChunk(device_batch);
     }
 
@@ -152,9 +183,7 @@ private:
         const size_t rows = chunk.rows();
         const cuda::stream_ref stream = chunk.stream();
         const TensorLayoutPtr layout = tryGetTensorLayout(product.tensors.type);
-        const GPU::DeviceColumnView & view = chunk.column(position);
-        if (view.kind != GPU::GPUColumnKind::Fixed || view.null_mask || view.fixed.width != layout->num_elements)
-            throw Exception(ErrorCodes::LOGICAL_ERROR, "Column {} on the GPU is not of {}", product.tensors.name, product.tensors.type->getName());
+        const GPU::DeviceFixedColumn & tensors = columnOf(chunk, position, product.tensors, layout->num_elements);
 
         /// Freed in the order of the stream, after the copies of the elements.
         GPU::DeviceBuffer result(stream);
@@ -164,7 +193,7 @@ private:
         const TensorArgument matrix(*product.matrix->column, product.matrix->layout);
         const te_batch lhs{
             .descriptor = TensorEngine::makeDescriptor(*layout),
-            .data = view.fixed.data,
+            .data = tensors.data,
             .byte_len = rows * layout->value_bytes,
             .rows = rows,
             .is_constant = false,
@@ -182,18 +211,54 @@ private:
         TensorEngine::checkError(
             te_matmul_on_device(&lhs, &rhs, &output, stream.get(), &error), error, "matmul", ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
 
-        for (const auto & element : product.elements)
+        addElements(product.elements, result_data, *product.result, tensors.element_type, chunk);
+    }
+
+    static void compute(const GPUTensorGraph & graph, const std::vector<size_t> & positions, GPUChunk & chunk)
+    {
+        VectorWithMemoryTracking<const char *> arguments;
+        for (size_t i = 0; i < positions.size(); ++i)
+        {
+            const auto & column = graph.columns[i];
+            const size_t width = isTensorType(column.type) ? tryGetTensorLayout(column.type)->num_elements : 1;
+            arguments.push_back(columnOf(chunk, positions[i], column, width).data);
+        }
+
+        /// Freed in the order of the stream, after the copies of the elements.
+        GPU::DeviceBuffer result(chunk.stream());
+        const TensorLayout & layout = *graph.graph->getResultLayout();
+        char * const result_data = result.grow(chunk.rows() * layout.value_bytes);
+        graph.graph->execute(arguments, result_data, chunk.rows(), chunk.stream().get());
+        addElements(graph.elements, result_data, layout, GPU::GPUElementType::Float32, chunk);
+    }
+
+    static const GPU::DeviceFixedColumn & columnOf(const GPUChunk & chunk, size_t position, const NameAndTypePair & column, size_t width)
+    {
+        const GPU::DeviceColumnView & view = chunk.column(position);
+        if (view.kind != GPU::GPUColumnKind::Fixed || view.null_mask || view.fixed.width != width)
+            throw Exception(ErrorCodes::LOGICAL_ERROR, "Column {} on the GPU is not of {}", column.name, column.type->getName());
+        return view.fixed;
+    }
+
+    /// Each element of the results of all rows becomes a column.
+    static void addElements(
+        const std::vector<GPUMatmul::Element> & elements, const char * results, const TensorLayout & layout, GPU::GPUElementType type, GPUChunk & chunk)
+    {
+        const size_t rows = chunk.rows();
+        const cuda::stream_ref stream = chunk.stream();
+        for (const auto & element : elements)
         {
             auto values = std::make_shared<GPU::DeviceBuffer>(stream);
-            char * const data = values->grow(rows * product.result->element_bytes);
-            GPU::copyElementOfRows(result_data, view.fixed.element_type, product.result->num_elements, element.index, rows, data, stream);
-            const GPU::DeviceFixedColumn column{.element_type = view.fixed.element_type, .data = data, .rows = rows};
+            char * const data = values->grow(rows * layout.element_bytes);
+            GPU::copyElementOfRows(results, type, layout.num_elements, element.index, rows, data, stream);
+            const GPU::DeviceFixedColumn column{.element_type = type, .data = data, .rows = rows};
             chunk.addColumn(column, std::move(values));
         }
     }
 
-    const std::vector<GPUMatmul> products;
-    std::vector<size_t> positions;
+    const GPUTensorExpressions expressions;
+    std::vector<size_t> product_positions;
+    std::vector<std::vector<size_t>> graph_positions;
 };
 
 }
@@ -288,11 +353,92 @@ std::optional<size_t> elementIndexOf(const ActionsDAG::Node & node, size_t size)
 
 }
 
-std::optional<NameAndTypePair> GPUMatmuls::add(const ActionsDAG::Node & node)
+std::optional<NameAndTypePair> GPUTensorExpressions::add(const ActionsDAG::Node & node)
 {
     if (!TensorEngine::shares_gpu)
         return {};
+    if (auto element = addProduct(node))
+        return element;
+    return addGraph(node);
+}
 
+std::vector<NameAndTypePair> GPUTensorExpressions::getColumns() const
+{
+    std::vector<NameAndTypePair> columns;
+    for (const auto & product : products)
+        columns.push_back(product.tensors);
+    for (const auto & graph : graphs)
+        columns.insert(columns.end(), graph.columns.begin(), graph.columns.end());
+    return columns;
+}
+
+std::optional<NameAndTypePair> GPUTensorExpressions::addGraph(const ActionsDAG::Node & node)
+{
+    if (!WhichDataType(node.result_type).isFloat32())
+        return {};
+
+    /// Either an element of the result, with an index for each dimension from the last one, or a result that is a number.
+    std::vector<const ActionsDAG::Node *> indexes;
+    const ActionsDAG::Node * tensor = &node;
+    while (isFunction(*tensor, "arrayElement", 2))
+    {
+        indexes.push_back(&withoutAliases(*tensor->children[1]));
+        const DataTypePtr & element_type = tensor->result_type;
+        tensor = &withoutAliases(*tensor->children[0]);
+        if (isFunction(*tensor, "CAST", 2) || isFunction(*tensor, "_CAST", 2))
+        {
+            const auto * array = typeid_cast<const DataTypeArray *>(tensor->result_type.get());
+            if (!array || !array->getNestedType()->equals(*element_type))
+                return {};
+            tensor = &withoutAliases(*tensor->children[0]);
+        }
+    }
+
+    const auto function = tryGetTensorFunction(*tensor);
+    if (!function)
+        return {};
+    const TensorLayoutPtr layout = isTensorType(tensor->result_type) ? tryGetTensorLayout(tensor->result_type) : nullptr;
+    if (indexes.size() != (layout ? layout->getRank() : 0) || (layout && layout->element_type != TypeIndex::Float32))
+        return {};
+    size_t index = 0;
+    for (size_t dim = 0; dim < indexes.size(); ++dim)
+    {
+        const auto position = elementIndexOf(*indexes[indexes.size() - 1 - dim], layout->shape[dim]);
+        if (!position)
+            return {};
+        index = index * layout->shape[dim] + *position;
+    }
+
+    GPUTensorGraph added;
+    ColumnsWithTypeAndName arguments;
+    for (const auto * operand : function->operands)
+    {
+        const bool is_constant = constantOf(*operand) != nullptr;
+        if (!is_constant && operand->type != ActionsDAG::ActionType::INPUT)
+            return {};
+        arguments.emplace_back(is_constant ? operand->column : nullptr, operand->result_type, operand->result_name);
+        if (!is_constant)
+            added.columns.emplace_back(operand->result_name, operand->result_type);
+    }
+    added.graph = TensorGraphOnGPU::tryCreate(function->operations, arguments);
+    if (!added.graph)
+        return {};
+
+    auto graph = std::ranges::find_if(graphs, [&](const GPUTensorGraph & other)
+    {
+        return other.columns == added.columns && other.graph->isEqualTo(*added.graph);
+    });
+    if (graph == graphs.end())
+        graph = graphs.insert(graphs.end(), std::move(added));
+
+    const String name = fmt::format("__tensor_{}_{}", graph - graphs.begin(), index);
+    if (std::ranges::find(graph->elements, index, &GPUMatmul::Element::index) == graph->elements.end())
+        graph->elements.push_back({.index = index, .name = name});
+    return NameAndTypePair(name, node.result_type);
+}
+
+std::optional<NameAndTypePair> GPUTensorExpressions::addProduct(const ActionsDAG::Node & node)
+{
     /// Either an element of the result, or the result of a product of two vectors, which is a number.
     const bool is_element = isFunction(node, "arrayElement", 2);
     const ActionsDAG::Node * product_node = &node;
@@ -354,43 +500,44 @@ std::optional<NameAndTypePair> GPUMatmuls::add(const ActionsDAG::Node & node)
     return NameAndTypePair(name, element_type);
 }
 
-GPUMatmulStep::GPUMatmulStep(SharedHeader input_header_, std::vector<GPUMatmul> products_)
-    : ITransformingStep(input_header_, std::make_shared<const Block>(withElements(*input_header_, products_)), gpuStepTraits(/*per_stream=*/true, /*preserves_number_of_rows=*/false))
-    , products(std::move(products_))
+GPUTensorStep::GPUTensorStep(SharedHeader input_header_, GPUTensorExpressions expressions_)
+    : ITransformingStep(input_header_, std::make_shared<const Block>(withElements(*input_header_, expressions_)), gpuStepTraits(/*per_stream=*/true, /*preserves_number_of_rows=*/false))
+    , expressions(std::move(expressions_))
 {
-    for (const auto & product : products)
+    for (const auto & column : expressions.getColumns())
     {
-        const auto * input = input_header_->findByName(product.tensors.name);
-        if (!input || !input->type->equals(*product.tensors.type))
+        const auto * input = input_header_->findByName(column.name);
+        if (!input || !input->type->equals(*column.type))
             throw Exception(
-                ErrorCodes::LOGICAL_ERROR, "A product on the GPU of column {}, which its input has not of type {}",
-                product.tensors.name, product.tensors.type->getName());
+                ErrorCodes::LOGICAL_ERROR, "An expression of tensors on the GPU of column {}, which its input has not of type {}",
+                column.name, column.type->getName());
     }
 }
 
-void GPUMatmulStep::updateOutputHeader()
+void GPUTensorStep::updateOutputHeader()
 {
-    output_header = std::make_shared<const Block>(withElements(*input_headers.front(), products));
+    output_header = std::make_shared<const Block>(withElements(*input_headers.front(), expressions));
 }
 
-void GPUMatmulStep::transformPipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
+void GPUTensorStep::transformPipeline(QueryPipelineBuilder & pipeline, const BuildQueryPipelineSettings &)
 {
     const Block & input = *input_headers.front();
-    pipeline.addSimpleTransform([&](const SharedHeader &) { return std::make_shared<GPUMatmulTransform>(products, input); });
+    pipeline.addSimpleTransform([&](const SharedHeader &) { return std::make_shared<GPUTensorTransform>(expressions, input); });
 }
 
-void GPUMatmulStep::describeActions(FormatSettings & format_settings) const
+void GPUTensorStep::describeActions(FormatSettings & format_settings) const
 {
-    for (const auto & product : products)
-        format_settings.out << format_settings.detail_prefix << "Multiplied on the device: " << describe(product) << "\n";
+    describeAll(expressions, [&](std::string_view kind, const String & description)
+    {
+        format_settings.out << format_settings.detail_prefix << kind << ": " << description << "\n";
+    });
 }
 
-void GPUMatmulStep::describeActions(JSONBuilder::JSONMap & map) const
+void GPUTensorStep::describeActions(JSONBuilder::JSONMap & map) const
 {
-    auto products_array = std::make_unique<JSONBuilder::JSONArray>();
-    for (const auto & product : products)
-        products_array->add(describe(product));
-    map.add("Multiplied on the device", std::move(products_array));
+    auto array = std::make_unique<JSONBuilder::JSONArray>();
+    describeAll(expressions, [&](std::string_view kind, const String & description) { array->add(fmt::format("{}: {}", kind, description)); });
+    map.add("Expressions of tensors", std::move(array));
 }
 
 }

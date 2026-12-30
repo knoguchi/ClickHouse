@@ -18,7 +18,7 @@
 #include <GPU/QueryPlan/GPUAggregatingStep.h>
 #include <GPU/QueryPlan/GPUExpressionStep.h>
 #include <GPU/QueryPlan/GPUFilterStep.h>
-#include <GPU/QueryPlan/GPUMatmulStep.h>
+#include <GPU/QueryPlan/GPUTensorStep.h>
 #include <GPU/QueryPlan/GPUToHostStep.h>
 #include <GPU/QueryPlan/MergeTreeCompressedColumnsReader.h>
 #include <GPU/QueryPlan/ReadFromGPUCompressedColumns.h>
@@ -602,16 +602,16 @@ bool optimizeAggregationOnGPU(QueryPlan::Node & node, QueryPlan::Nodes & nodes, 
     NameSet value_names;
     std::vector<GPUExpressionStep::Expression> derived;
 #if USE_TENSOR_ENGINE
-    /// The products of tensors that the arguments take elements of.
-    GPUMatmuls matmuls;
+    /// The functions of tensors that the arguments take elements of.
+    GPUTensorExpressions tensor_expressions;
 #endif
-    NameSet matmul_elements;
-    const GPU::GPUComputedInput matmul_element = [&]([[maybe_unused]] const ActionsDAG::Node & function) -> std::optional<NameAndTypePair>
+    NameSet tensor_elements;
+    const GPU::GPUComputedInput tensor_element = [&]([[maybe_unused]] const ActionsDAG::Node & function) -> std::optional<NameAndTypePair>
     {
 #if USE_TENSOR_ENGINE
-        if (auto element = matmuls.add(function))
+        if (auto element = tensor_expressions.add(function))
         {
-            matmul_elements.insert(element->name);
+            tensor_elements.insert(element->name);
             return element;
         }
 #endif
@@ -668,17 +668,17 @@ bool optimizeAggregationOnGPU(QueryPlan::Node & node, QueryPlan::Nodes & nodes, 
                         const auto & wide = dag.addFunction(
                             FunctionFactory::instance().get("toFloat64", reading->getContext()), {dag.getOutputs().front()}, derived_name);
                         dag.getOutputs() = {&wide};
-                        compiled = GPU::compileGPUExpression(dag, derived_name, refusal, matmul_element);
+                        compiled = GPU::compileGPUExpression(dag, derived_name, refusal, tensor_element);
                     }
                     else if (expression)
-                        compiled = GPU::compileGPUExpression(expression->getExpression(), name, refusal, matmul_element);
+                        compiled = GPU::compileGPUExpression(expression->getExpression(), name, refusal, tensor_element);
                     if (!compiled)
                         GPU_AGGREGATION_REFUSE("an aggregated column that is neither a stored column the device reads nor one it computes: " + refusal);
                     if (read_header.has(derived_name))
                         GPU_AGGREGATION_REFUSE("a computed argument of the name of a column the read produces");
                     for (const auto & input : compiled->columns)
                     {
-                        if (matmul_elements.contains(input.name))
+                        if (tensor_elements.contains(input.name))
                             continue;
                         const auto input_column = read_column_of(input.name);
                         if (!input_column || !input_column->type->equals(*input.type) || isString(*input_column->type)
@@ -718,11 +718,13 @@ bool optimizeAggregationOnGPU(QueryPlan::Node & node, QueryPlan::Nodes & nodes, 
     }
 
 #if USE_TENSOR_ENGINE
-    for (const auto & product : matmuls.products)
+    for (const auto & tensors : tensor_expressions.getColumns())
     {
-        const auto column = read_column_of(product.tensors.name);
-        if (!column || !column->type->equals(*product.tensors.type))
-            GPU_AGGREGATION_REFUSE("a `matmul` of a column that is not a stored column the device reads");
+        const auto column = read_column_of(tensors.name);
+        if (!column || !column->type->equals(*tensors.type))
+            GPU_AGGREGATION_REFUSE("a function of tensors of a column that is not a stored column the device reads");
+        if (key_names.contains(column->name))
+            GPU_AGGREGATION_REFUSE("a column that is both a key and the input of a function of tensors");
         if (value_names.insert(column->name).second)
             values.push_back(*column);
     }
@@ -819,9 +821,9 @@ bool optimizeAggregationOnGPU(QueryPlan::Node & node, QueryPlan::Nodes & nodes, 
             "PREWHERE on the device");
 
 #if USE_TENSOR_ENGINE
-    if (!matmuls.products.empty())
+    if (!tensor_expressions.empty())
         top = add_node(
-            std::make_unique<GPUMatmulStep>(top->step->getOutputHeader(), std::move(matmuls.products)), top, "Products of tensors on the device");
+            std::make_unique<GPUTensorStep>(top->step->getOutputHeader(), std::move(tensor_expressions)), top, "Functions of tensors on the device");
 #endif
 
     if (!derived.empty())

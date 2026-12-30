@@ -9,6 +9,8 @@
 #include <DataTypes/IDataType.h>
 #include <Common/VectorWithMemoryTracking.h>
 
+#include <boost/noncopyable.hpp>
+
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -57,6 +59,37 @@ FunctionOverloadResolverPtr tryGetTensorArithmetic(std::string_view function_nam
 
 /// A function that computes all operations at once. Its result is the result of the last one.
 FunctionBasePtr createTensorGraphFunction(TensorOperations operations, const ColumnsWithTypeAndName & arguments);
+
+struct TensorLayout;
+using TensorLayoutPtr = std::shared_ptr<const TensorLayout>;
+
+/// Computes all operations at once for tensors and numbers of `Float32` in the memory of the GPU.
+class TensorGraphOnGPU : private boost::noncopyable
+{
+public:
+    /// The arguments with constant columns become a part of the graph.
+    /// Null if the GPU does not support the types or an operation, or if there is no GPU.
+    static std::shared_ptr<const TensorGraphOnGPU> tryCreate(const TensorOperations & operations, const ColumnsWithTypeAndName & arguments);
+
+    ~TensorGraphOnGPU();
+
+    /// The addresses are of the columns of the arguments that are not constant. The result is ready for the work that is put in `cu_stream` later.
+    void execute(const VectorWithMemoryTracking<const char *> & arguments, char * result, size_t rows, void * cu_stream) const;
+
+    /// A number is a tensor of the shape `[1]`.
+    const TensorLayoutPtr & getResultLayout() const;
+
+    size_t getNumberOfOperations() const;
+
+    /// Whether it gives the same results for the same arguments.
+    bool isEqualTo(const TensorGraphOnGPU & other) const;
+
+private:
+    struct Impl;
+    explicit TensorGraphOnGPU(std::unique_ptr<const Impl> impl_);
+
+    std::unique_ptr<const Impl> impl;
+};
 
 }
 

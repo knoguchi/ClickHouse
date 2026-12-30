@@ -9,6 +9,7 @@
 #include <Functions/TensorGraph.h>
 #include <Functions/TensorLayout.h>
 #include <Interpreters/ActionsDAG.h>
+#include <Interpreters/fuseTensorFunctions.h>
 #include <Common/Exception.h>
 #include <Common/checkStackSize.h>
 #include <Common/typeid_cast.h>
@@ -33,14 +34,6 @@ namespace
 
 using Node = ActionsDAG::Node;
 using NodeRawConstPtrs = ActionsDAG::NodeRawConstPtrs;
-
-/// A function of tensors as operations of Tensor Engine.
-struct TensorFunction
-{
-    /// The number `i` in an operation is the operand `i`, or the result of the operation `i - number of operands`.
-    TensorOperations operations;
-    NodeRawConstPtrs operands;
-};
 
 /// The type of elements if the value is a tensor, and the type itself otherwise.
 TypeIndex getElementType(const DataTypePtr & type)
@@ -374,6 +367,64 @@ void appendInPostOrder(
     }
 }
 
+/// `root` and the functions whose results it uses as one function. `get_function` returns nullptr for the nodes that stay operands.
+template <typename GetFunction>
+TensorFunction combineFunctions(const Node * root, GetFunction && get_function)
+{
+    UnorderedSetWithMemoryTracking<const Node *> visited;
+    NodeRawConstPtrs combined_nodes;
+    appendInPostOrder(
+        root, visited, combined_nodes,
+        [&](const Node * node) { return !get_function(node); },
+        [&](const Node * node) -> const NodeRawConstPtrs &
+        {
+            const TensorFunction * function = get_function(node);
+            return function ? function->operands : node->children;
+        });
+
+    /// The arguments have the first numbers.
+    std::ranges::stable_partition(combined_nodes, [&](const Node * node) { return !get_function(node); });
+    UnorderedMapWithMemoryTracking<const Node *, size_t> numbers;
+    TensorFunction result;
+    for (const auto * node : combined_nodes)
+    {
+        const TensorFunction * function = get_function(node);
+        if (!function)
+        {
+            numbers.emplace(node, result.operands.size());
+            result.operands.push_back(node);
+            continue;
+        }
+        const auto & operands = function->operands;
+        const size_t first_result = result.operands.size() + result.operations.size();
+        for (auto operation : function->operations)
+        {
+            for (auto & operand : operation.operands)
+                operand = operand < operands.size() ? numbers.at(operands[operand]->getWithoutAlias())
+                                                    : first_result + operand - operands.size();
+            result.operations.push_back(std::move(operation));
+        }
+        /// The last operation gives the result.
+        numbers.emplace(node, result.operands.size() + result.operations.size() - 1);
+    }
+    return result;
+}
+
+}
+
+std::optional<TensorFunction> tryGetTensorFunction(const ActionsDAG::Node & node)
+{
+    UnorderedMapWithMemoryTracking<const Node *, std::optional<TensorFunction>> functions;
+    const auto get_function = [&](const Node * other) -> const TensorFunction *
+    {
+        auto it = functions.find(other);
+        if (it == functions.end())
+            it = functions.emplace(other, tryGetFunction(*other)).first;
+        return it->second ? &*it->second : nullptr;
+    };
+    if (!get_function(&node))
+        return {};
+    return combineFunctions(&node, get_function);
 }
 
 /** The functions are divided into groups, each of which becomes one function. A function belongs to the group of the functions that use
@@ -439,44 +490,16 @@ void ActionsDAG::fuseTensorFunctions(
         if (size == group_sizes.end() || size->second < 2)
             continue;
 
-        UnorderedSetWithMemoryTracking<const Node *> visited;
-        NodeRawConstPtrs group_nodes;
-        const auto is_in_group = [&](const Node * other) { return functions.contains(other) && groups.at(other) == &node; };
-        appendInPostOrder(
-            &node, visited, group_nodes,
-            [&](const Node * other) { return !is_in_group(other); },
-            [&](const Node * other) -> const NodeRawConstPtrs &
-            { return is_in_group(other) ? functions.at(other).operands : other->children; });
-
-        /// The arguments have the first numbers.
-        std::ranges::stable_partition(group_nodes, [&](const Node * other) { return !is_in_group(other); });
-        UnorderedMapWithMemoryTracking<const Node *, size_t> numbers;
-        NodeRawConstPtrs new_children;
-        ColumnsWithTypeAndName arguments;
-        TensorOperations group_operations;
-        for (const auto * other : group_nodes)
+        auto combined = combineFunctions(&node, [&](const Node * other) -> const TensorFunction *
         {
-            if (!is_in_group(other))
-            {
-                numbers.emplace(other, new_children.size());
-                new_children.push_back(other);
-                arguments.emplace_back(other->column, other->result_type, other->result_name);
-                continue;
-            }
-            const auto & [function_operations, operands] = functions.at(other);
-            const size_t first_result = new_children.size() + group_operations.size();
-            for (auto operation : function_operations)
-            {
-                for (auto & operand : operation.operands)
-                    operand = operand < operands.size() ? numbers.at(operands[operand]->getWithoutAlias())
-                                                        : first_result + operand - operands.size();
-                group_operations.push_back(std::move(operation));
-            }
-            /// The last operation gives the result.
-            numbers.emplace(other, new_children.size() + group_operations.size() - 1);
-        }
+            const auto it = functions.find(other);
+            return it != functions.end() && groups.at(other) == &node ? &it->second : nullptr;
+        });
+        ColumnsWithTypeAndName arguments;
+        for (const auto * operand : combined.operands)
+            arguments.emplace_back(operand->column, operand->result_type, operand->result_name);
 
-        auto function = createTensorGraphFunction(std::move(group_operations), arguments);
+        auto function = createTensorGraphFunction(std::move(combined.operations), arguments);
         if (!function->getResultType()->equals(*node.result_type))
             throw Exception(
                 ErrorCodes::LOGICAL_ERROR, "Unexpected type of the graph of tensors for {}: {}, expected {}",
@@ -488,7 +511,7 @@ void ActionsDAG::fuseTensorFunctions(
 
         node.function = function->prepare(arguments);
         node.function_base = std::move(function);
-        node.children = std::move(new_children);
+        node.children = std::move(combined.operands);
         is_fused = true;
     }
 

@@ -58,9 +58,9 @@ set(DBMS_FUNCTIONS
     vectorQuantization.cpp # createInternalFunctionQuantizeDistanceResolver used from useVectorSearchWithQuantizedCodes.cpp
     extractTimeZoneFromFunctionArguments.cpp # extractTimeZoneFromFunctionArguments (DateTimeTransforms.h, FunctionsConversion.cpp)
     EinsumModel.cpp # EinsumModel (Used by array/einsum.cpp)
-    EinsumSpec.cpp # parseEinsumSpec (Used by GPUMatmulStep.cpp)
+    EinsumSpec.cpp # parseEinsumSpec (Used by GPUTensorStep.cpp)
     TensorGraph.cpp # createTensorGraphFunction (Used by ActionsDAG::fuseTensorFunctions)
-    TensorLayout.cpp # tryGetTensorLayout (Used by GPUMatmulStep.cpp)
+    TensorLayout.cpp # tryGetTensorLayout (Used by GPUTensorStep.cpp)
     generateSnowflakeID.cpp
     FunctionGenerateRandomStructure.cpp # FunctionGenerateRandomStructure::generateRandomDataType (Used by StorageGenerateRandom.cpp)
     extractKeyValuePairs.cpp # KeyValuePairExtractor (Used by HivePartitioningUtils.cpp)
