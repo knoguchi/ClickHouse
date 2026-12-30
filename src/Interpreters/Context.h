@@ -148,6 +148,7 @@ namespace GPU
 class GPUDevice;
 }
 #endif
+class TensorWeightCache;
 class VectorSimilarityIndexCache;
 class TextIndexTokensCache;
 class TextIndexHeaderCache;
@@ -1890,6 +1891,9 @@ public:
     void setGPU(const ServerSettings & server_settings);
     /// Throws when `enable_gpu` is not set.
     GPU::GPUDevice & getGPU() const;
+    /// Returns the native handle of a stream of the GPU device, which the context holds until the shutdown. Tensor Engine
+    /// runs its products on it, see `TensorEngine::useGPUStream`.
+    void * takeGPUStreamForTensorEngine() const;
     /// Applies the limits of the cache of the kernels compiled for expressions from the reloaded `server_settings`.
     /// Without a GPU there is no cache to resize, as `enable_gpu` takes effect only at the start of the server.
     void updateGPUKernelCacheConfiguration(const ServerSettings & server_settings);
@@ -1957,6 +1961,11 @@ public:
     void updateIndexMarkCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size);
     std::shared_ptr<MarkCache> getIndexMarkCache() const;
     void clearIndexMarkCache() const;
+
+    void setTensorWeightCache(size_t max_size_in_bytes);
+    void updateTensorWeightCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size);
+    /// Null if the cache has not been created, as on the client side.
+    std::shared_ptr<TensorWeightCache> getTensorWeightCache() const;
 
     void setVectorSimilarityIndexCache(const String & cache_policy, size_t max_size_in_bytes, size_t max_entries, double size_ratio);
     void updateVectorSimilarityIndexCacheConfiguration(const Poco::Util::AbstractConfiguration & config, size_t max_cache_size);

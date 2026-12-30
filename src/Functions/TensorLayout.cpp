@@ -1,6 +1,8 @@
 #include <Functions/TensorLayout.h>
 
+#include <DataTypes/DataTypeFixedArray.h>
 #include <Common/Exception.h>
+#include <Common/typeid_cast.h>
 #include <base/arithmeticOverflow.h>
 
 #include <fmt/ranges.h>
@@ -50,6 +52,20 @@ TensorLayout::TensorLayout(TypeIndex element_type_, VectorWithMemoryTracking<UIn
 String TensorLayout::getShapeName() const
 {
     return fmt::format("[{}]", fmt::join(shape, ", "));
+}
+
+TensorLayoutPtr tryGetTensorLayout(const DataTypePtr & type)
+{
+    VectorWithMemoryTracking<UInt64> shape;
+    const IDataType * element_type = type.get();
+    while (const auto * array_type = typeid_cast<const DataTypeFixedArray *>(element_type))
+    {
+        shape.push_back(array_type->getArraySize());
+        element_type = array_type->getNestedType().get();
+    }
+    if (shape.empty())
+        return nullptr;
+    return std::make_shared<const TensorLayout>(element_type->getTypeId(), std::move(shape));
 }
 
 }

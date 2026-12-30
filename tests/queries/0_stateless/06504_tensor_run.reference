@@ -1,0 +1,51 @@
+Constants
+([14,25],[1])	Tuple(FixedArray(2, Float32), FixedArray(1, UInt32))
+[[14,25],[20,31]]	FixedArray(2, 2, Float32)
+([14,25],[1])	Tuple(FixedArray(2, Float32), FixedArray(1, UInt32))
+[[14,25],[20,31]]	Array(FixedArray(2, Float32))
+Rows of fixed and of different shapes
+1	([[14,25]],[[1]])	Tuple(Array(FixedArray(2, Float32)), Array(FixedArray(1, UInt32)))
+2	([[20,31]],[[1]])	Tuple(Array(FixedArray(2, Float32)), Array(FixedArray(1, UInt32)))
+3	([[14,25],[20,31]],[[1],[1]])	Tuple(Array(FixedArray(2, Float32)), Array(FixedArray(1, UInt32)))
+5	([[26,37]],[[1]])	Tuple(Array(FixedArray(2, Float32)), Array(FixedArray(1, UInt32)))
+1	[[14,25]]
+2	[[20,31]]
+3	[[14,25],[20,31]]
+4	[]
+5	[[26,37]]
+1	[12,22]
+2	[14,24]
+3	[16,26]
+4	[18,28]
+5	[20,30]
+0
+The same as einsum
+100000	0
+Constants for many rows
+0	[14,25]
+1	[14,25]
+2	[14,25]
+1
+A number
+([0,0],[0])	Tuple(FixedArray(2, Float32), FixedArray(1, Float32))
+([10,20],[30])	Tuple(FixedArray(2, Float32), FixedArray(1, Float32))
+Growing state in a recursive query
+0	[]
+1	[0]
+2	[0,10]
+3	[0,10,20]
+4	[0,10,20,30]
+The cache follows the table
+[12,22]
+[12,22]
+[102,202]
+06504_cached	1	0
+06504_changed	0	1
+Weights of 8-bit numbers
+([8319,-3937,762],[[1,-128],[2,127],[3,0]])	Tuple(FixedArray(3, Float32), FixedArray(3, 2, Int8))
+Row 1:
+──────
+tupleElement(y, 1): [13,26]
+tupleElement(y, 2): [[0],[2],[4],[6],[8],[10],[12],[14],[16],[18],[20],[22],[24],[26],[28],[30],[32],[34],[36],[38],[40],[42],[44],[46],[48],[50],[52],[54],[56],[58],[60],[62]]
+toTypeName(y):      Tuple(FixedArray(2, Float32), FixedArray(32, 1, Float32))
+Errors

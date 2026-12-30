@@ -1111,7 +1111,7 @@ checksum = "157a8ba7b480713b56f4c09fd13fc3e0a22a5dfab8097ba61cbc5feef950788a"
 dependencies = [
  "glob",
  "libc",
- "libloading",
+ "libloading 0.8.9",
 ]
 
 [[package]]
@@ -1611,6 +1611,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0369ee1ad671834580515889b80f2ea915f23b8be8d0daa4bbaf2ac5c7590835"
 dependencies = [
  "cipher",
+]
+
+[[package]]
+name = "cudarc"
+version = "0.19.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7359bf1de037ddada72729c3acec9b040f3468400c6e9e740b01ba0cd2e89562"
+dependencies = [
+ "libloading 0.9.1",
 ]
 
 [[package]]
@@ -3021,6 +3030,16 @@ name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link 0.2.1",
+]
+
+[[package]]
+name = "libloading"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a1832accd5a4ca2795ace4d05d15c4039be15b62d3b950eff99746a990e3cc10"
 dependencies = [
  "cfg-if",
  "windows-link 0.2.1",
@@ -4959,6 +4978,7 @@ version = "0.3.0"
 dependencies = [
  "tensor-engine-core",
  "tensor-engine-cpu",
+ "tensor-engine-cuda",
  "tensor-engine-ir",
  "tensor-engine-runtime",
 ]
@@ -4972,6 +4992,16 @@ name = "tensor-engine-cpu"
 version = "0.3.0"
 dependencies = [
  "tensor-engine-core",
+]
+
+[[package]]
+name = "tensor-engine-cuda"
+version = "0.3.0"
+dependencies = [
+ "cudarc",
+ "tensor-engine-core",
+ "tensor-engine-ir",
+ "tensor-engine-runtime",
 ]
 
 [[package]]

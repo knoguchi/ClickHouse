@@ -7,7 +7,11 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Functions/FunctionFactory.h>
 #include <Functions/IFunction.h>
-#include <Common/typeid_cast.h>
+#include <Common/UnorderedMapWithMemoryTracking.h>
+#include <Common/assert_cast.h>
+
+#include <array>
+#include <mutex>
 
 
 namespace DB
@@ -22,21 +26,6 @@ namespace ErrorCodes
 namespace
 {
 
-/// The shape of a (multidimensional) `FixedArray` type. Null if it is another type.
-TensorLayoutPtr tryGetLayout(const DataTypePtr & type)
-{
-    VectorWithMemoryTracking<UInt64> shape;
-    const IDataType * element_type = type.get();
-    while (const auto * array_type = typeid_cast<const DataTypeFixedArray *>(element_type))
-    {
-        shape.push_back(array_type->getArraySize());
-        element_type = array_type->getNestedType().get();
-    }
-    if (shape.empty())
-        return nullptr;
-    return std::make_shared<const TensorLayout>(element_type->getTypeId(), std::move(shape));
-}
-
 /// `matmul(lhs, rhs)` multiplies, in every row, the tensor `lhs` by the matrix `rhs`.
 /// The types and the shapes are checked, and the product is computed, by Tensor Engine (see `tensor_engine.h`).
 class FunctionMatmul final : public IFunction
@@ -48,6 +37,13 @@ public:
     {
         TensorEngine::checkVersion();
         return std::make_shared<FunctionMatmul>();
+    }
+
+    ~FunctionMatmul() override
+    {
+        /// The GPU copies are needed only by the query of this function, so they are dropped with the function.
+        for (const auto & [column, constant] : constants)
+            TensorEngine::forgetConstant(constant.identity.data());
     }
 
     String getName() const override { return name; }
@@ -64,7 +60,7 @@ public:
         TensorLayoutPtr layouts[2];
         for (size_t i = 0; i < 2; ++i)
         {
-            layouts[i] = tryGetLayout(arguments[i]);
+            layouts[i] = tryGetTensorLayout(arguments[i]);
             if (!layouts[i])
                 throw Exception(
                     ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
@@ -90,9 +86,9 @@ public:
         if (input_rows_count == 0)
             return result_type->createColumn();
 
-        const auto result_layout = tryGetLayout(result_type);
-        const TensorArgument lhs(*arguments[0].column, tryGetLayout(arguments[0].type));
-        const TensorArgument rhs(*arguments[1].column, tryGetLayout(arguments[1].type));
+        const auto result_layout = tryGetTensorLayout(result_type);
+        const TensorArgument lhs(*arguments[0].column, tryGetTensorLayout(arguments[0].type));
+        const TensorArgument rhs(*arguments[1].column, tryGetTensorLayout(arguments[1].type));
 
         const auto resolved = resolve(*lhs.layout, *rhs.layout, input_rows_count);
         if (resolved.byte_len / input_rows_count != result_layout->value_bytes)
@@ -114,7 +110,11 @@ public:
         {
             const size_t end = std::min(lhs.findRangeEnd(begin, input_rows_count), rhs.findRangeEnd(begin, input_rows_count));
             const te_batch lhs_batch = lhs.makeBatch(begin, end);
-            const te_batch rhs_batch = rhs.makeBatch(begin, end);
+            te_batch rhs_batch = rhs.makeBatch(begin, end);
+            /// A constant that many rows use gets an identity, so that the GPU keeps its copy for the products of the query.
+            /// A constant of one row is not kept, since its copy would not be used again.
+            if (rhs.is_constant && end - begin > 1)
+                rhs_batch.cache_key = constantIdentity(*arguments[1].column).data();
             const te_batch_output output{
                 .descriptor = TensorEngine::makeDescriptor(*result_layout),
                 .data = result_data + begin * result_layout->value_bytes,
@@ -131,6 +131,28 @@ public:
     }
 
 private:
+    struct Constant
+    {
+        /// Kept, so that no other column gets its address while the identity is in use.
+        ColumnPtr column;
+        std::array<uint8_t, 16> identity;
+    };
+
+    /// The identity of the constant column `column` (see `TensorArgument::is_constant`). It is kept until the function is destroyed.
+    const std::array<uint8_t, 16> & constantIdentity(const IColumn & column) const
+    {
+        const ColumnPtr & data = assert_cast<const ColumnConst &>(column).getDataColumnPtr();
+        const std::lock_guard lock(constants_mutex);
+        auto it = constants.find(data.get());
+        if (it == constants.end())
+            it = constants.emplace(data.get(), Constant{.column = data, .identity = TensorEngine::newConstantIdentity()}).first;
+        return it->second.identity;
+    }
+
+    /// By their data columns. Guarded by `constants_mutex`, since the function is used by all threads of the query.
+    mutable std::mutex constants_mutex;
+    mutable UnorderedMapWithMemoryTracking<const IColumn *, Constant> constants;
+
     static te_matmul_result resolve(const TensorLayout & lhs, const TensorLayout & rhs, size_t rows)
     {
         const te_descriptor lhs_descriptor = TensorEngine::makeDescriptor(lhs);

@@ -1,12 +1,19 @@
--- The parameter `g` of a lambda function passed to a builtin function is a value, so `g(0)` calls the outer `g`.
+-- The parameter `g` of a lambda function passed to a builtin function is a value, so `g(0)` in a tensor element
+-- calls the outer `g`, which depends on the index `i`: the element cannot be moved out of the lambda function of `einsum`.
+WITH x -> a[i] AS g
+SELECT einsum(i -> arrayMap(g -> g(0), [0])[1][i]) FROM (SELECT [[1, 2], [3, 4]] AS a, 1 AS i); -- { serverError BAD_ARGUMENTS }
 WITH x -> a[i] AS g
 SELECT arrayMap(i -> arrayMap(g -> g(0), [0])[1][i], [1, 2]) FROM (SELECT [[1, 2], [3, 4]] AS a, 1 AS i);
 
 -- The same in a subscript that is not an index.
 WITH x -> i AS g
+SELECT einsum(i -> a[i][arrayMap(g -> g(0), [0])[1]]) FROM (SELECT [[1, 2], [3, 4]] AS a, 1 AS i); -- { serverError BAD_ARGUMENTS }
+WITH x -> i AS g
 SELECT arrayMap(i -> a[i][arrayMap(g -> g(0), [0])[1]], [1, 2]) FROM (SELECT [[1, 2], [3, 4]] AS a, 1 AS i);
 
 -- A parameter of a lambda function passed to a lambda function bound in the query can be a function, so it hides the outer `g`.
+WITH x -> a[i] AS g, (h, y) -> h(y) AS invoke
+SELECT einsum(i -> invoke((g -> g(0)), (x -> [x + 5, x + 6]))[i]) FROM (SELECT [[1, 2], [3, 4]] AS a, 1 AS i);
 WITH x -> a[i] AS g, (h, y) -> h(y) AS invoke
 SELECT arrayMap(i -> invoke((g -> g(0)), (x -> [x + 5, x + 6]))[i], [1, 2]) FROM (SELECT [[1, 2], [3, 4]] AS a, 1 AS i);
 

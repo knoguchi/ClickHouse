@@ -300,7 +300,8 @@ Every function that accepts an [Array](/reference/data-types/array) accepts a `F
 and returns the same result as for `Array`. A few functions keep the fixed size:
 
 - the subscript operator `arr[i]` returns the element, which is a `FixedArray` for a multidimensional array, and `arr[i, j]` is the same as `arr[i][j]`;
-- [arrayMap](/reference/functions/regular-functions/array-functions#arrayMap) returns a `FixedArray` of the same size, so `arr[][1]`, which is a shorthand for `arrayMap(x -> x[1], arr)`, returns a `FixedArray` as well.
+- [arrayMap](/reference/functions/regular-functions/array-functions#arrayMap) returns a `FixedArray` of the same size, so `arr[][1]`, which is a shorthand for `arrayMap(x -> x[1], arr)`, returns a `FixedArray` as well;
+- [einsum](/reference/functions/regular-functions/array-functions#einsum) returns a `FixedArray` when the sizes of all dimensions of the result are known from the types of its arguments.
 
 A `FixedArray` cannot be inside [Nullable](/reference/data-types/nullable), like an `Array`.
 )DOCS_MD",

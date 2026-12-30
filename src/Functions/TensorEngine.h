@@ -6,8 +6,13 @@
 
 #include <Functions/TensorLayout.h>
 #include <Common/Exception.h>
+#include <Common/logger_useful.h>
 
 #include <tensor_engine.h>
+
+#include <array>
+#include <atomic>
+#include <cstring>
 
 
 namespace DB
@@ -39,6 +44,9 @@ inline uint32_t getDType(TypeIndex element_type)
     {
         case TypeIndex::Float32: return TE_FLOAT32;
         case TypeIndex::Float64: return TE_FLOAT64;
+        case TypeIndex::UInt32: return TE_UINT32;
+        case TypeIndex::Int8: return TE_INT8;
+        case TypeIndex::UInt8: return TE_Q8_0; /// The bytes of its blocks. There are no numbers of 8 bits without a sign.
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
     }
 }
@@ -49,6 +57,9 @@ inline TypeIndex getElementType(uint32_t dtype)
     {
         case TE_FLOAT32: return TypeIndex::Float32;
         case TE_FLOAT64: return TypeIndex::Float64;
+        case TE_UINT32: return TypeIndex::UInt32;
+        case TE_INT8: return TypeIndex::Int8;
+        case TE_Q8_0: return TypeIndex::UInt8;
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements from Tensor Engine: {}", dtype);
     }
 }
@@ -59,6 +70,60 @@ inline te_descriptor makeDescriptor(const TensorLayout & layout)
         .dtype = getDType(layout.element_type),
         .rank = static_cast<uint32_t>(layout.getRank()),
         .shape = layout.shape.data()};
+}
+
+/// The identity of a new constant for `te_batch::cache_key`. It is unique in the process, since the GPU keeps its copies of
+/// the constants for the whole process.
+inline std::array<uint8_t, 16> newConstantIdentity()
+{
+    static std::atomic<UInt64> last{0};
+    std::array<uint8_t, 16> identity{};
+    const UInt64 number = ++last;
+    std::memcpy(identity.data(), &number, sizeof(number));
+    return identity;
+}
+
+/// Whether Tensor Engine has a device, on a stream of the GPU engine of the server, so that `te_matmul_on_device` can take
+/// the memory of that engine. Set at the start of the server.
+inline std::atomic<bool> shares_gpu{false};
+
+/// Drops the device copy of the constant with the 16-byte `identity`, see `te_forget_constant`. It does not throw, since
+/// it is called from destructors.
+inline void forgetConstant(const uint8_t * identity)
+{
+    te_error error{};
+    if (te_forget_constant(identity, &error) != TE_OK)
+        LOG_WARNING(getLogger("TensorEngine"), "Cannot drop a constant from the GPU: {}", std::string_view(error.message));
+}
+
+/// Runs the direct products with constant inputs on `cu_stream`, a stream of the primary context of the device, which
+/// stays owned by the caller until `releaseGPU`. See `te_gpu_set_stream`.
+inline void useGPUStream(void * cu_stream)
+{
+    te_error error{};
+    if (te_gpu_set_stream(0, cu_stream, &error) == TE_OK)
+    {
+        shares_gpu = true;
+        return;
+    }
+    LOG_WARNING(getLogger("TensorEngine"), "Cannot use the GPU stream, the products with constant inputs run on the CPU: {}", std::string_view(error.message));
+}
+
+/// Stops the use of the GPU: the products run on the CPU, and the device, with its cached weights, is dropped.
+inline void releaseGPU()
+{
+    shares_gpu = false;
+    te_gpu_set_device(-1, nullptr);
+}
+
+/// Uses the CUDA device `index` for the direct products with constant inputs. If the device cannot be used,
+/// for example because there is no CUDA device, the products run on the CPU.
+inline void useGPU(int32_t index)
+{
+    te_error error{};
+    if (te_gpu_set_device(index, &error) == TE_OK)
+        return;
+    LOG_WARNING(getLogger("TensorEngine"), "Cannot use the GPU, the products with constant inputs run on the CPU: {}", std::string_view(error.message));
 }
 
 /// `mismatch_error_code` is for the arguments whose element types or shapes do not fit.

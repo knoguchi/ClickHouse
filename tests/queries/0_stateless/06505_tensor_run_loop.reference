@@ -1,0 +1,9 @@
+The number of steps differs between rows
+0	([[0,2],[0,4],[0,8]],[3,2,1])	Tuple(Array(FixedArray(2, Float32)), Array(UInt32))
+1	([[2,2],[4,4]],[3,2])	Tuple(Array(FixedArray(2, Float32)), Array(UInt32))
+2	([[4,2]],[3])	Tuple(Array(FixedArray(2, Float32)), Array(UInt32))
+3	([],[])	Tuple(Array(FixedArray(2, Float32)), Array(UInt32))
+4	([[8,2]],[3])	Tuple(Array(FixedArray(2, Float32)), Array(UInt32))
+5	([],[])	Tuple(Array(FixedArray(2, Float32)), Array(UInt32))
+A loop can be cancelled
+Errors

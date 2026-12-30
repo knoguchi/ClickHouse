@@ -1,7 +1,24 @@
--- Regressions for `FixedArray` and the subscripts `arr[i, j]`: the user function `__subscripts`, `FINAL` with `FixedArray` keys
--- and the read in order with a `FixedArray` constant.
+-- Regressions for `FixedArray`, the subscripts `arr[i, j]` and the lambda form of `einsum`: functions bound by aliases inside
+-- the lambda function of `einsum`, the user function `__subscripts`, `FINAL` with `FixedArray` keys and the read in order
+-- with a `FixedArray` constant.
 
 SET allow_experimental_fixed_array_type = 1;
+
+-- A function bound to a lambda function by an alias inside the lambda function of `einsum` is a local name:
+-- the array of a tensor element cannot be computed outside of the lambda function.
+WITH x -> [100] AS f SELECT einsum(i -> length(arrayMap((x -> [x + 1]) AS f, [0])) + f(1)[i]); -- { serverError BAD_ARGUMENTS }
+WITH x -> [100] AS g SELECT einsum(i -> length(arrayMap(g AS f, [0])) + f(1)[i]); -- { serverError BAD_ARGUMENTS }
+-- A function bound outside of the lambda function of `einsum` is the same in the arguments of `einsum`.
+WITH x -> [100, 200] AS f SELECT einsum(i -> f(1)[i]);
+
+-- A call of a lambda function bound by an alias uses the indices of the lambda function.
+SELECT einsum(i -> length(arrayMap((x -> a[i]) AS f, [0])) + f(0) * a[i]) FROM (SELECT [1, 2] AS a);
+
+-- An alias of an identifier that refers to a lambda function binds `multiply` to it as well.
+WITH (x, y) -> x + y AS f SELECT einsum(i -> length(arrayMap(f AS multiply, [0], [0])) + multiply(a[i], a[i])) FROM (SELECT [1, 2] AS a);
+SELECT einsum(i -> length(arrayMap(((x, y) -> x + y) AS f, [0], [0])) + length(arrayMap(f AS multiply, [0], [0])) + multiply(a[i], a[i])) FROM (SELECT [1, 2] AS a);
+-- An alias of an identifier that is not a lambda function does not.
+SELECT einsum(i -> length([b AS multiply]) + multiply(a[i], a[i])) FROM (SELECT [1, 2] AS a, 0 AS b);
 
 -- The user function `__subscripts` is a function, not several subscripts.
 WITH (x, y) -> 1 AS __subscripts SELECT [[10, 20], [30, 40]][__subscripts(1, 2)];

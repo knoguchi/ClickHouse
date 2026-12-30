@@ -151,7 +151,7 @@ struct DeviceDAG
     std::vector<NameAndTypePair> columns;
 };
 
-std::optional<DeviceDAG> deviceDAGOf(const ActionsDAG::Node & root, String & refusal)
+std::optional<DeviceDAG> deviceDAGOf(const ActionsDAG::Node & root, String & refusal, const GPUComputedInput & computed_input)
 {
     ActionsDAG::NodeRawConstPtrs inputs;
     DeviceDAG result{.dag = getCompilableDAG(&root, inputs, {}), .columns = {}};
@@ -159,6 +159,14 @@ std::optional<DeviceDAG> deviceDAGOf(const ActionsDAG::Node & root, String & ref
     for (const auto * input : inputs)
     {
         const ActionsDAG::Node & node = *withoutAliases(input);
+        if (node.type == ActionsDAG::ActionType::FUNCTION && computed_input)
+        {
+            if (auto computed = computed_input(node))
+            {
+                result.columns.push_back(std::move(*computed));
+                continue;
+            }
+        }
         if (node.type == ActionsDAG::ActionType::FUNCTION)
             refusal = "a function that does not compile: `" + node.function_base->getName() + "`";
         else if (node.type != ActionsDAG::ActionType::INPUT)
@@ -312,7 +320,8 @@ std::optional<std::string> emitPTX(llvm::Module & module, llvm::TargetMachine & 
     return std::string(ptx.str());
 }
 
-std::optional<CompiledGPUExpression> compile(const ActionsDAG & dag, const String & output_name, GPUExpressionResult output, String & refusal)
+std::optional<CompiledGPUExpression> compile(
+    const ActionsDAG & dag, const String & output_name, GPUExpressionResult output, String & refusal, const GPUComputedInput & computed_input)
 {
     const ActionsDAG::Node * output_node = dag.tryFindInOutputs(output_name);
     if (!output_node)
@@ -324,7 +333,7 @@ std::optional<CompiledGPUExpression> compile(const ActionsDAG & dag, const Strin
     ActionsDAG expression = ActionsDAG::cloneSubDAG({output_node}, true);
     const ActionsDAG::Node * root = withoutAliases(expression.getOutputs().front());
 
-    auto compiled_dag = deviceDAGOf(*root, refusal);
+    auto compiled_dag = deviceDAGOf(*root, refusal, computed_input);
     if (!compiled_dag)
         return {};
     DeviceDAG & device_dag = *compiled_dag;
@@ -391,12 +400,13 @@ std::optional<CompiledGPUExpression> compile(const ActionsDAG & dag, const Strin
 
 std::optional<CompiledGPUExpression> compileGPUFilter(const ActionsDAG & dag, const String & filter_column_name, String & refusal)
 {
-    return compile(dag, filter_column_name, GPUExpressionResult::Bitmask, refusal);
+    return compile(dag, filter_column_name, GPUExpressionResult::Bitmask, refusal, {});
 }
 
-std::optional<CompiledGPUExpression> compileGPUExpression(const ActionsDAG & dag, const String & output_name, String & refusal)
+std::optional<CompiledGPUExpression> compileGPUExpression(
+    const ActionsDAG & dag, const String & output_name, String & refusal, const GPUComputedInput & computed_input)
 {
-    return compile(dag, output_name, GPUExpressionResult::Value, refusal);
+    return compile(dag, output_name, GPUExpressionResult::Value, refusal, computed_input);
 }
 
 }

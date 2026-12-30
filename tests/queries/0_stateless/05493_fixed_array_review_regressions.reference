@@ -29,5 +29,9 @@
 [[1,2],[3,4]]	Array(FixedArray(2, UInt8))
 -- correlated subquery
 [[1,2],[3,4]]	FixedArray(2, 2, UInt8)
+-- einsum alias
+[2,4]
+[11,22]
+-- einsum cancellation
 -- setting
 [1,2]

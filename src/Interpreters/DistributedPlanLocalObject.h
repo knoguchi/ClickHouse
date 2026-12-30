@@ -28,6 +28,7 @@ struct DistributedPlanLocalObject
         EmbeddedDictionaries,
         TimeSeriesTagsCollector,
         AIFunction,
+        TensorWeights,
     };
 
     struct Entry

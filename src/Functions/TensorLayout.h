@@ -2,6 +2,7 @@
 
 #include <Core/TypeId.h>
 #include <Core/Types.h>
+#include <DataTypes/IDataType_fwd.h>
 #include <Common/VectorWithMemoryTracking.h>
 
 #include <memory>
@@ -50,5 +51,9 @@ struct TensorLayout
 };
 
 using TensorLayoutPtr = std::shared_ptr<const TensorLayout>;
+
+/// The layout of a (multidimensional) `FixedArray` type. Null if it is another type.
+/// Throws if it has elements or a shape that `TensorLayout` does not support.
+TensorLayoutPtr tryGetTensorLayout(const DataTypePtr & type);
 
 }
