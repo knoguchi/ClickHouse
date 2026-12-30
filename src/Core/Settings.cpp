@@ -12260,6 +12260,10 @@ Allows creation of columns of the experimental [FixedArray](/reference/data-type
 that already have such columns can be attached and used regardless of this setting.
 )", EXPERIMENTAL | FEATURE_GATE, \
         {"27.1", false, false, "New experimental setting for the `FixedArray` data type."}) \
+    DECLARE(Bool, fuse_tensor_functions, true, R"(
+Computes nested functions of tensors, for example, `softmax(matmul(x, w) + b)`, as one graph. The result is the same.
+)", EXPERIMENTAL, \
+        {"27.1", false, true, "New setting to compute nested functions of tensors as one graph."}) \
     DECLARE(Bool, allow_experimental_hash_functions, false, R"(
 Has no effect. No hash function currently requires this setting. It is kept so that queries and settings profiles that set it continue to work.
 )", EXPERIMENTAL | FEATURE_GATE) \

@@ -1,0 +1,64 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+DROP TABLE IF EXISTS tensors;
+CREATE TABLE tensors (i Int32, a FixedArray(4, Float32), b FixedArray(4, Float32), m FixedArray(4, 4, Float32), c FixedArray(2, 3, 4, Float32), d FixedArray(4, Float64)) ENGINE = Memory SETTINGS allow_experimental_fixed_array_type = 1;
+INSERT INTO tensors SELECT
+    number,
+    arrayMap(x -> sin(number * 4 + x), range(4)),
+    arrayMap(x -> cos(number * 4 + x), range(4)),
+    arrayMap(x -> arrayMap(y -> sin(number + x * 4 + y), range(4)), range(4)),
+    arrayMap(x -> arrayMap(y -> arrayMap(z -> cos(number + x * 12 + y * 4 + z), range(4)), range(3)), range(2)),
+    arrayMap(x -> sin(number * 4 + x), range(4))
+FROM numbers(5000);
+
+SELECT 'Known values';
+WITH [1, 2]::FixedArray(2, Float32) AS x, [[1, 0], [1, 1]]::FixedArray(2, 2, Float32) AS w, materialize(x) AS v
+SELECT einsum('k,kj->j', v, w) + 1 AS r1, einsum('k,jk->j', v + v, w) AS r2, einsum('k,k->', v * 2, v) AS r3, einsum('i,j->ij', v, v + 1) AS r4,
+    einsum('ii->i', matmul(w, w) + v) AS r5, toTypeName(r1), toTypeName(r2), toTypeName(r3), toTypeName(r4), toTypeName(r5);
+
+SELECT 'One graph';
+WITH (SELECT m FROM tensors WHERE i = 5) AS w, (SELECT b FROM tensors WHERE i = 5) AS y
+SELECT count() FROM tensors WHERE NOT ignore(softmax(einsum('k,kj->j', a, w) + y)) SETTINGS max_threads = 1, log_comment = 'einsum_fused';
+WITH (SELECT m FROM tensors WHERE i = 5) AS w, (SELECT b FROM tensors WHERE i = 5) AS y
+SELECT count() FROM tensors WHERE NOT ignore(softmax(einsum('k,kj->j', a, w) + y)) SETTINGS max_threads = 1, log_comment = 'einsum_separate', fuse_tensor_functions = 0;
+WITH (SELECT m FROM tensors WHERE i = 5) AS w, (SELECT b FROM tensors WHERE i = 5) AS y
+SELECT count() FROM tensors WHERE NOT ignore(softmax(einsum((j, k) -> a[k] * w[k][j]) + y)) SETTINGS max_threads = 1, log_comment = 'einsum_with_lambda_fused';
+SYSTEM FLUSH LOGS query_log;
+SELECT log_comment, ProfileEvents['FunctionExecute'] - min(ProfileEvents['FunctionExecute']) OVER () AS additional_functions
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'einsum_%' ORDER BY log_comment;
+
+SELECT 'The same results with and without a graph';
+{% for query in [
+    "softmax(einsum('k,kj->j', a, m) + b)",
+    "softmax(einsum('k,jk->j', a, m) * 2)",
+    "einsum('k,kj->j', softmax(einsum('k,kj->j', a, m)), m)",
+    "einsum('ik,kj->ij', m, m) + a",
+    "einsum('ij->ji', m + a)",
+    "einsum('ij->i', m * m)",
+    "einsum('ij->', m * m)",
+    "einsum('k,k->', a + b, a) * b",
+    "einsum('k,k->', softmax(a), b)",
+    "einsum('ii->i', m + a) * b",
+    "einsum('ii', m + a)",
+    "einsum('i,j->ij', a * 2, b + 1)",
+    "einsum('bik,k->bi', c * 0.5, a + 1)",
+    "einsum('bik,bjk->bij', c + a, c)",
+    "einsum('i,ij,j->', a + b, m, b)",
+    "einsum('i->i', a + b) + 1",
+    "einsum('i->i', einsum('i->i', a))",
+    "einsum('k,k->', a, d) * a",
+    "einsum('k,kj->j', a, m) + einsum('k,kj->j', b, m) * einsum('k,k->', a, b)",
+    "einsum('ij,ij->ij', (x, y) -> x - y, m, m + a)",
+    "(einsum('k,kj->j', a + b, m), einsum('k,kj->j', a + b, m) * 2)",
+    "arrayFold((h, x) -> softmax(einsum('k,kj->j', h, m) * x + b), [1, 2, 3], a)",
+] -%}
+SELECT (SELECT sum(cityHash64(toString(tuple({{ query }})))) FROM tensors SETTINGS fuse_tensor_functions = 1) = (SELECT sum(cityHash64(toString(tuple({{ query }})))) FROM tensors SETTINGS fuse_tensor_functions = 0);
+{% endfor %}
+SELECT 'The same as matmul';
+SELECT countIf(softmax(einsum('k,kj->j', a, m) + b) != softmax(matmul(a, m) + b)) FROM tensors;
+
+SELECT 'Errors';
+SELECT softmax(einsum('k,kj->j', a, m)) + einsum('k,kj->j', [1, 2]::FixedArray(2, Float32), m) FROM tensors; -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+
+DROP TABLE tensors;

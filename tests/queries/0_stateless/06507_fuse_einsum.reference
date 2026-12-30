@@ -1,0 +1,35 @@
+Known values
+[4,3]	[2,6]	10	[[2,3],[4,6]]	[2,3]	FixedArray(2, Float32)	FixedArray(2, Float32)	Float32	FixedArray(2, 2, Float32)	FixedArray(2, Float32)
+One graph
+5000
+5000
+5000
+einsum_fused	0
+einsum_separate	2
+einsum_with_lambda_fused	0
+The same results with and without a graph
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+1
+The same as matmul
+0
+Errors

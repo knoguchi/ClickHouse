@@ -1,0 +1,503 @@
+#include <Functions/TensorGraph.h>
+
+#if USE_TENSOR_ENGINE
+
+#include <Columns/ColumnFixedArray.h>
+#include <Columns/ColumnConst.h>
+#include <Columns/ColumnString.h>
+#include <Columns/ColumnVector.h>
+#include <DataTypes/DataTypeFixedArray.h>
+#include <DataTypes/DataTypeLowCardinality.h>
+#include <DataTypes/DataTypesNumber.h>
+#include <Functions/EinsumModel.h>
+#include <Functions/FunctionFactory.h>
+#include <Functions/FunctionHelpers.h>
+#include <Functions/IFunction.h>
+#include <Functions/IFunctionAdaptors.h>
+#include <Functions/TensorArgument.h>
+#include <Interpreters/CancellationBudget.h>
+#include <Interpreters/castColumn.h>
+#include <Common/assert_cast.h>
+
+#include <fmt/format.h>
+#include <fmt/ranges.h>
+
+#include <algorithm>
+#include <mutex>
+#include <optional>
+
+
+namespace DB
+{
+
+namespace ErrorCodes
+{
+    extern const int ILLEGAL_TYPE_OF_ARGUMENT;
+    extern const int LOGICAL_ERROR;
+}
+
+struct EinsumOperation
+{
+    EinsumSpec spec;
+    EinsumSpec::Indices sizes;
+};
+
+namespace
+{
+
+constexpr size_t min_batch_rows = 64;
+constexpr size_t max_batch_rows_of_graph = 4096;
+constexpr size_t max_batch_bytes = 64 << 20;
+constexpr size_t max_cached_models = 4;
+
+DataTypePtr getNumberType(TypeIndex element_type)
+{
+    if (element_type == TypeIndex::Float32)
+        return make_intrusive<DataTypeFloat32>();
+    return make_intrusive<DataTypeFloat64>();
+}
+
+/// Computes a graph of operations on tensors with fixed shapes in every row.
+/// An argument is a tensor, or a number, which is converted to the type of the elements and used for all of them.
+class FunctionTensorGraph final : public IFunction
+{
+public:
+    FunctionTensorGraph(String name_, size_t num_arguments_, TensorOperations operations_)
+        : name(std::move(name_)), num_arguments(num_arguments_), operations(std::move(operations_))
+    {
+    }
+
+    String getName() const override { return name; }
+    size_t getNumberOfArguments() const override { return num_arguments; }
+    bool useDefaultImplementationForConstants() const override { return true; }
+    /// A matrix that `JOIN` repeats for many rows is used for all of them at once, without copying it for every row.
+    bool useDefaultImplementationForReplicatedColumns() const override { return false; }
+    /// The shapes are in the types, so the arguments must not be converted to `Array`.
+    bool useDefaultImplementationForFixedArray() const override { return false; }
+    bool isSuitableForShortCircuitArgumentsExecution(const DataTypesWithConstInfo & /*arguments*/) const override { return true; }
+
+    DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
+    {
+        const auto first_tensor = std::ranges::find_if(arguments, isTensorType);
+        for (size_t i = 0; i < arguments.size(); ++i)
+            if (!isTensorType(arguments[i]) && (first_tensor == arguments.end() || !isNativeNumber(arguments[i])))
+                throw Exception(
+                    ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
+                    "Illegal type {} of argument {} of function {}, expected FixedArray of Float32 or Float64",
+                    arguments[i]->getName(), i + 1, name);
+
+        const TypeIndex element_type = tryGetTensorLayout(*first_tensor)->element_type;
+        VectorWithMemoryTracking<TensorLayoutPtr> layouts;
+        VectorWithMemoryTracking<te_descriptor> descriptors;
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            const auto & layout = layouts.emplace_back(tryGetTensorLayout(arguments[i]));
+            if (layout && layout->element_type != element_type)
+                throw Exception(
+                    ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
+                    "Illegal type {} of argument {} of function {}, expected elements of the same type as in {}",
+                    arguments[i]->getName(), i + 1, name, (*first_tensor)->getName());
+            descriptors.push_back(layout ? TensorEngine::makeDescriptor(*layout) : makeNumberDescriptor(element_type));
+        }
+
+        /// Without rows, it only checks the types.
+        te_model_result result;
+        te_error error;
+        const Model model(*this, element_type, VectorWithMemoryTracking<Argument>(arguments.size()));
+        checkError(te_model_resolve(model.model, descriptors.data(), descriptors.size(), 0, &result, 1, &error), error);
+
+        DataTypePtr type = getNumberType(TensorEngine::getElementType(result.dtype));
+        if (hasNumberAsResult())
+            return type;
+        for (size_t i = result.rank; i > 0; --i)
+            type = make_intrusive<DataTypeFixedArray>(result.shape[i - 1], type);
+        return type;
+    }
+
+    ColumnPtr executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type, size_t input_rows_count) const override
+    {
+        if (input_rows_count == 0)
+            return result_type->createColumn();
+
+        const auto result_layout = hasNumberAsResult()
+            ? std::make_shared<const TensorLayout>(result_type->getTypeId(), VectorWithMemoryTracking<UInt64>{1})
+            : tryGetTensorLayout(result_type);
+        const TypeIndex element_type = result_layout->element_type;
+        Columns columns;
+        VectorWithMemoryTracking<Argument> inputs;
+        size_t max_value_bytes = result_layout->value_bytes;
+        for (const auto & argument : arguments)
+        {
+            ColumnPtr column = argument.column;
+            if (auto layout = tryGetTensorLayout(argument.type))
+            {
+                /// It is better to copy repeated vectors than to compute every one of them on its own.
+                if (layout->getRank() < 2)
+                    column = column->convertToFullColumnIfReplicated();
+                auto & input = inputs.emplace_back(Argument{.tensor = TensorArgument(*column, layout)});
+                if (!input.tensor->is_constant)
+                    max_value_bytes = std::max(max_value_bytes, layout->value_bytes);
+                else if (input_rows_count > 1)
+                    input.shared = assert_cast<const ColumnConst &>(*column).getDataColumnPtr();
+            }
+            else
+            {
+                column = castColumn({column->convertToFullColumnIfReplicated(), argument.type, argument.name}, getNumberType(element_type));
+                inputs.push_back({.numbers = column.get()});
+            }
+            columns.push_back(std::move(column));
+        }
+
+        ColumnPtr result;
+        char * result_data = nullptr;
+        result_layout->dispatchByElementType([&](auto element)
+        {
+            auto elements = ColumnVector<decltype(element)>::create(input_rows_count * result_layout->num_elements);
+            result_data = reinterpret_cast<char *>(elements->getData().data());
+            result = std::move(elements);
+        });
+
+        /// The results of the operations are stored for all rows of a batch, so large batches do not fit in the cache of the CPU.
+        /// For small ones, the preparation of `matmul`, which copies the matrix, takes longer than the computation.
+        size_t max_batch_rows = input_rows_count;
+        if (operations.size() > 1)
+            max_batch_rows = std::clamp<size_t>(max_batch_bytes / std::max<size_t>(max_value_bytes, 1), min_batch_rows, max_batch_rows_of_graph);
+
+        const auto model = getModel(element_type, inputs);
+        VectorWithMemoryTracking<te_batch> batches;
+        const std::function<void()> check_cancellation = makeCancellationCheck(name);
+        for (size_t begin = 0; begin < input_rows_count;)
+        {
+            check_cancellation();
+            size_t end = std::min(input_rows_count, begin + max_batch_rows);
+            for (const auto & input : inputs)
+                if (input.tensor)
+                    end = input.tensor->findRangeEnd(begin, end);
+            batches.clear();
+            for (const auto & input : inputs)
+                if (!input.shared)
+                    batches.push_back(input.makeBatch(element_type, begin, end));
+
+            const te_batch_output output{
+                .descriptor = TensorEngine::makeDescriptor(*result_layout),
+                .data = result_data + begin * result_layout->value_bytes,
+                .byte_len = (end - begin) * result_layout->value_bytes,
+                .rows = end - begin};
+            te_error error;
+            checkError(te_model_execute(model->model, batches.data(), batches.size(), &output, 1, &error), error);
+            begin = end;
+        }
+
+        if (hasNumberAsResult())
+            return result;
+        for (size_t i = result_layout->getRank(); i > 0; --i)
+            result = ColumnFixedArray::create(result, result_layout->shape[i - 1]);
+        return result;
+    }
+
+private:
+    /// In the graph, it is a tensor of the shape `[1]`.
+    bool hasNumberAsResult() const { return operations.back().einsum && operations.back().einsum->spec.output.empty(); }
+
+    /// Either tensors or numbers. The batches refer to the data of the column.
+    struct Argument
+    {
+        std::optional<TensorArgument> tensor = std::nullopt;
+        const IColumn * numbers = nullptr;
+        /// The column with the tensor if it is the same for all rows. It is then a part of the model, and has no batches.
+        ColumnPtr shared = nullptr;
+
+        te_batch makeBatch(TypeIndex element_type, size_t begin, size_t end) const
+        {
+            if (tensor)
+                return tensor->makeBatch(begin, end);
+
+            const auto * column_const = typeid_cast<const ColumnConst *>(numbers);
+            const auto & column = column_const ? column_const->getDataColumn() : *numbers;
+            const size_t number_bytes = column.sizeOfValueIfFixed();
+            return {
+                .descriptor = makeNumberDescriptor(element_type),
+                .data = column.getRawData().data() + (column_const ? 0 : begin * number_bytes),
+                .byte_len = (column_const ? 1 : end - begin) * number_bytes,
+                .rows = end - begin,
+                .is_constant = column_const != nullptr,
+                .cache_key = nullptr};
+        }
+    };
+
+    struct Model
+    {
+        te_model * model = nullptr;
+        /// For each argument, `Argument::shared`. The model refers to the data.
+        Columns shared;
+        VectorWithMemoryTracking<EinsumGraph::Diagonal> diagonals;
+
+        Model(const FunctionTensorGraph & function, TypeIndex element_type, const VectorWithMemoryTracking<Argument> & arguments)
+        {
+            VectorWithMemoryTracking<te_shared> shared_inputs;
+            for (const auto & argument : arguments)
+            {
+                shared.push_back(argument.shared);
+                if (argument.shared)
+                    shared_inputs.push_back({
+                        .descriptor = TensorEngine::makeDescriptor(*argument.tensor->layout),
+                        .data = argument.tensor->data.data(),
+                        .byte_len = argument.tensor->layout->value_bytes});
+            }
+            const String text = function.formatGraph(element_type, arguments, diagonals);
+            VectorWithMemoryTracking<UInt64> diagonal_sizes;
+            diagonal_sizes.reserve(diagonals.size());
+            for (const auto & diagonal : diagonals)
+            {
+                diagonal_sizes.push_back(diagonal.positions.size());
+                shared_inputs.push_back({
+                    .descriptor = {.dtype = TE_UINT32, .rank = 1, .shape = &diagonal_sizes.back()},
+                    .data = diagonal.positions.data(),
+                    .byte_len = diagonal.positions.size() * sizeof(UInt32)});
+            }
+            te_error error;
+            function.checkError(te_model_load(text.data(), text.size(), shared_inputs.data(), shared_inputs.size(), &model, &error), error);
+        }
+
+        ~Model() { te_model_release(model); }
+
+        Model(const Model &) = delete;
+        Model & operator=(const Model &) = delete;
+    };
+
+    using ModelPtr = std::shared_ptr<const Model>;
+
+    /// The blocks of a query share the models, since Tensor Engine keeps what it prepares for the shared tensors, also on the GPU.
+    ModelPtr getModel(TypeIndex element_type, const VectorWithMemoryTracking<Argument> & arguments) const
+    {
+        const std::lock_guard lock(models_mutex);
+        for (const auto & model : models)
+            if (std::ranges::equal(model->shared, arguments, {}, {}, &Argument::shared))
+                return model;
+
+        auto model = std::make_shared<const Model>(*this, element_type, arguments);
+        if (models.size() == max_cached_models)
+            models.erase(models.begin());
+        models.push_back(model);
+        return model;
+    }
+
+    /// All elements have the same type, because there are no operations that change it. `diagonals` are declared after the arguments.
+    String formatGraph(
+        TypeIndex element_type,
+        const VectorWithMemoryTracking<Argument> & arguments,
+        VectorWithMemoryTracking<EinsumGraph::Diagonal> & diagonals) const
+    {
+        const std::string_view type_name = element_type == TypeIndex::Float32 ? "Float32" : "Float64";
+        String declarations;
+        VectorWithMemoryTracking<String> values;
+        for (size_t i = 0; i < num_arguments; ++i)
+        {
+            values.push_back(fmt::format("v{}", i));
+            if (arguments[i].shared)
+                declarations += fmt::format("(shared {} {} ({}))", values[i], type_name, fmt::join(arguments[i].tensor->layout->shape, " "));
+            else
+                declarations += fmt::format("(per_row {} {})", values[i], type_name);
+        }
+
+        String bindings;
+        for (const auto & operation : operations)
+        {
+            VectorWithMemoryTracking<String> operands;
+            for (size_t operand : operation.operands)
+                operands.push_back(values[operand]);
+
+            String value = fmt::format("v{}", values.size());
+            if (operation.einsum)
+            {
+                auto graph = makeEinsumGraph(operation.einsum->spec, operation.einsum->sizes, operands, value + "_");
+                bindings += graph.bindings;
+                value = std::move(graph.output);
+                for (auto & diagonal : graph.diagonals)
+                {
+                    declarations += fmt::format("(shared {} UInt32 ({}))", diagonal.name, diagonal.positions.size());
+                    diagonals.push_back(std::move(diagonal));
+                }
+            }
+            else
+                bindings += fmt::format("({} ({} {}))", value, operation.name, fmt::join(operands, " "));
+            values.push_back(std::move(value));
+        }
+        return fmt::format("(graph {} (let* ({}) (output {})))", declarations, bindings, values.back());
+    }
+
+    static te_descriptor makeNumberDescriptor(TypeIndex element_type)
+    {
+        return {.dtype = TensorEngine::getDType(element_type), .rank = 0, .shape = nullptr};
+    }
+
+    void checkError(int32_t code, const te_error & error) const
+    {
+        TensorEngine::checkError(code, error, name, ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
+    }
+
+    const String name;
+    const size_t num_arguments;
+    const TensorOperations operations;
+
+    /// The types of the arguments are the same for all calls. Guarded by `models_mutex`, since all threads of the query use the function.
+    mutable std::mutex models_mutex;
+    mutable VectorWithMemoryTracking<ModelPtr> models;
+};
+
+FunctionPtr createTensorFunction(String name, std::string_view operation, size_t num_arguments)
+{
+    TensorEngine::checkVersion();
+    TensorOperation result{.name = operation, .einsum = nullptr, .operands = {}};
+    for (size_t i = 0; i < num_arguments; ++i)
+        result.operands.push_back(i);
+    return std::make_shared<FunctionTensorGraph>(std::move(name), num_arguments, TensorOperations{std::move(result)});
+}
+
+}
+
+bool isTensorType(const DataTypePtr & type)
+{
+    size_t rank = 0;
+    size_t num_elements = 1;
+    const IDataType * element_type = type.get();
+    while (const auto * array_type = typeid_cast<const DataTypeFixedArray *>(element_type))
+    {
+        ++rank;
+        const size_t size = array_type->getArraySize();
+        if (size == 0 || size > TensorLayout::MAX_VALUE_BYTES / sizeof(Float64) / num_elements)
+            return false;
+        num_elements *= size;
+        element_type = array_type->getNestedType().get();
+    }
+    return rank > 0 && rank <= TE_MAX_RANK && TensorLayout::isSupportedElementType(element_type->getTypeId());
+}
+
+namespace
+{
+
+/// Null if the function is not a sum of products of tensors with elements of the type of the result, or if Tensor Engine does not support it.
+std::shared_ptr<const EinsumOperation> tryGetEinsumOperation(const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type)
+{
+    const auto * subscripts = arguments[0].column ? checkAndGetColumnConst<ColumnString>(arguments[0].column.get()) : nullptr;
+    if (!subscripts)
+        return nullptr;
+
+    const TypeIndex element_type = isTensorType(result_type) ? tryGetTensorLayout(result_type)->element_type : result_type->getTypeId();
+    auto operation = std::make_shared<EinsumOperation>();
+    operation->spec = parseEinsumSpec(subscripts->getValue<String>());
+    const auto & inputs = operation->spec.inputs;
+    operation->sizes.assign(operation->spec.numIndices(), 0);
+    for (size_t i = 1; i < arguments.size(); ++i)
+    {
+        /// It is also not a tensor if it is a lambda function.
+        if (!isTensorType(arguments[i].type))
+            return nullptr;
+        const auto layout = tryGetTensorLayout(arguments[i].type);
+        if (layout->element_type != element_type)
+            return nullptr;
+        for (size_t dim = 0; dim < layout->getRank(); ++dim)
+            operation->sizes[inputs[i - 1][dim]] = layout->shape[dim];
+    }
+
+    /// It returns its argument, so there is nothing to compute.
+    if (inputs.size() == 1 && inputs[0] == operation->spec.output)
+        return nullptr;
+    if (!isEinsumSupported(operation->spec, operation->sizes))
+        return nullptr;
+    return operation;
+}
+
+}
+
+std::optional<TensorOperation>
+tryGetTensorOperation(const String & function_name, const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type)
+{
+    TensorOperation operation;
+    if (function_name == "einsum")
+    {
+        operation.einsum = tryGetEinsumOperation(arguments, result_type);
+        if (!operation.einsum)
+            return {};
+        return operation;
+    }
+
+    if (!isTensorType(result_type))
+        return {};
+    if (function_name == "matmul")
+        operation.name = "matmul";
+    else if (function_name == "softmax")
+        operation.name = "softmax";
+    else if (function_name == "plus")
+        operation.name = "add";
+    else if (function_name == "multiply")
+        operation.name = "mul";
+    else
+        return {};
+    return operation;
+}
+
+FunctionOverloadResolverPtr tryGetTensorArithmetic(std::string_view function_name, const ColumnsWithTypeAndName & arguments)
+{
+    if (arguments.size() != 2)
+        return {};
+
+    std::optional<TypeIndex> element_type;
+    for (const auto & argument : arguments)
+    {
+        if (isTensorType(argument.type))
+        {
+            const TypeIndex type = tryGetTensorLayout(argument.type)->element_type;
+            if (element_type && *element_type != type)
+                return {};
+            element_type = type;
+        }
+        else if (!isNativeNumber(removeLowCardinality(argument.type)))
+            return {};
+    }
+    if (!element_type)
+        return {};
+
+    const std::string_view operation = function_name == "plus" ? "add" : "mul";
+    return std::make_shared<FunctionToOverloadResolverAdaptor>(createTensorFunction(String(function_name), operation, 2));
+}
+
+FunctionBasePtr createTensorGraphFunction(TensorOperations operations, const ColumnsWithTypeAndName & arguments)
+{
+    if (operations.empty())
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A graph of tensors has no operations");
+    TensorEngine::checkVersion();
+    return FunctionToOverloadResolverAdaptor(std::make_shared<FunctionTensorGraph>("tensorGraph", arguments.size(), std::move(operations)))
+        .build(arguments);
+}
+
+REGISTER_FUNCTION(TensorGraph)
+{
+    const FunctionDocumentation::IntroducedIn introduced_in = {27, 1};
+    const auto category = FunctionDocumentation::Category::MachineLearning;
+
+    factory.registerFunction(
+        "softmax",
+        [](ContextPtr) { return createTensorFunction("softmax", "softmax", 1); },
+        FunctionDocumentation{
+            .description = R"(
+Turns the numbers of a tensor into probabilities: the exponent of each number, divided by the sum of the exponents along the last axis.
+In a matrix, every row adds up to 1.
+)",
+            .syntax = "softmax(tensor)",
+            .arguments = {{"tensor", "A tensor of `Float32` or `Float64`.", {"FixedArray(N, T)"}}},
+            .returned_value = {"A tensor of the same type.", {"FixedArray(N, T)"}},
+            .examples = {{"Probabilities of two classes", R"(
+SELECT softmax([0, 0]::FixedArray(2, Float32)) AS res
+)", R"(
+┌─res───────┐
+│ [0.5,0.5] │
+└───────────┘
+)"}},
+            .introduced_in = introduced_in,
+            .category = category});
+}
+
+}
+
+#endif
