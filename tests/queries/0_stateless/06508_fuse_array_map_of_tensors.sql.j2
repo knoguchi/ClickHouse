@@ -1,0 +1,69 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+DROP TABLE IF EXISTS tensors;
+CREATE TABLE tensors (i Int32, f Float32, a FixedArray(4, Float32), b FixedArray(4, Float32), m FixedArray(4, 4, Float32), d FixedArray(4, Float64)) ENGINE = Memory SETTINGS allow_experimental_fixed_array_type = 1;
+INSERT INTO tensors SELECT
+    number,
+    number / 1000,
+    arrayMap(x -> sin(number * 4 + x), range(4)),
+    arrayMap(x -> cos(number * 4 + x), range(4)),
+    arrayMap(x -> arrayMap(y -> sin(number + x * 4 + y), range(4)), range(4)),
+    arrayMap(x -> sin(number * 4 + x), range(4))
+FROM numbers(5000);
+
+SELECT 'The numbers of a tensor keep their type';
+WITH [1, 2]::FixedArray(2, Float32) AS x, materialize(x) AS v, [1, 2]::FixedArray(2, Float64) AS y, [1, 2]::FixedArray(2, UInt8) AS z
+SELECT arrayMap(e -> e * 2, x) AS r1, arrayMap(e -> 1 / e, v) AS r2, arrayMap(e -> e + 1, y) AS r3, arrayMap(e -> e + 1, z) AS r4, arrayMap(e -> toFloat64(e), v) AS r5,
+    toTypeName(r1), toTypeName(r2), toTypeName(r3), toTypeName(r4), toTypeName(r5), toTypeName(arrayMap(e -> e * 2, [1, 2]::Array(Float32)));
+SELECT DISTINCT toTypeName(arrayMap(e -> e * f + 1, a)) FROM remote('127.0.0.{1,2}', currentDatabase(), tensors);
+
+SELECT 'Known values';
+WITH materialize([1, 4]::FixedArray(2, Float32)) AS v, materialize([[1, 2], [3, 4]]::FixedArray(2, 2, Float32)) AS w
+SELECT arrayMap(x -> sqrt(x) * 2 - 1, v + v * 0) AS r1, arrayMap(x -> -x / 2, v * 2) AS r2, arrayMap((x, y) -> x - y, v + 1, v * 2) AS r3,
+    arrayMap(r -> arrayMap(x -> x * 10, r), w + 1) AS r4, arrayMap(r -> r * v, w + 1) AS r5, arrayMap((x, r) -> r * x, v + 1, w + 1) AS r6;
+
+SELECT 'Number of additional functions without and with a graph';
+{% set queries = [
+    ("softmax(arrayMap(x -> 1 / (1 + exp(-x)), einsum('k,kj->j', a, m)) + b)", "fused"),
+    ("arrayMap(x -> x * 2 - 1, a + b) * 2", "fused"),
+    ("arrayMap((x, y) -> x * y - sqrt(exp(y)), a + b, b * 2)", "fused"),
+    ("arrayMap(x -> x * f + i / 3, a + b)", "fused"),
+    ("arrayMap(x -> x * f, d + 1)", "fused"),
+    ("arrayMap(x -> x * x, arrayMap(x -> x * x + x, a + b))", "fused"),
+    ("arrayMap(r -> softmax(r * b), m + a)", "fused"),
+    ("arrayMap(r -> arrayMap(x -> exp(x) * 0.5, r), m + a)", "fused"),
+    ("arrayMap(r -> arrayMap((x, y) -> x * y + f, r, r * b), m + a)", "fused"),
+    ("arrayMap((x, r) -> r * x, a + b, m + a)", "separate"),
+    ("arrayMap((x, r) -> arrayMap(y -> y * x, r), a + b, m + a)", "separate"),
+    ("arrayMap(r -> arrayMap(x -> x * r[1], r), m + a)", "separate"),
+    ("arrayMap(x -> x > 0 ? x : 0, a + b)", "separate"),
+    ("arrayMap(x -> f, a + b)", "separate"),
+    ("arrayMap(x -> x, a + b)", "separate"),
+    ("arrayMap((x, y) -> x, a * 2, b * 3)", "separate"),
+    ("arrayMap(x -> x * (i * i), a + b)", "fused"),
+    ("arrayMap(x -> toFloat64(x), a + b)", "separate"),
+] -%}
+{% for query, kind in queries -%}
+SELECT ignore({{ query }}) FROM tensors FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = 0, log_comment = 'array_map_{{ "%02d" | format(loop.index) }}_0';
+SELECT ignore({{ query }}) FROM tensors FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = 1, log_comment = 'array_map_{{ "%02d" | format(loop.index) }}_1';
+{% endfor -%}
+SYSTEM FLUSH LOGS query_log;
+SELECT number, if(functions[1] = functions[2], 'separate', 'fused') = expected
+FROM
+(
+    SELECT toUInt8(splitByChar('_', log_comment)[3]) AS number, arrayMap(x -> x.2, arraySort(groupArray((log_comment, ProfileEvents['FunctionExecute'])))) AS functions,
+        [{% for query, kind in queries %}'{{ kind }}'{{ ", " if not loop.last }}{% endfor %}][number] AS expected
+    FROM system.query_log
+    WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'array_map_%'
+    GROUP BY number
+)
+ORDER BY number;
+
+SELECT 'The same results with and without a graph, except for rounding';
+{% for query, kind in queries -%}
+SELECT arrayMax(arrayMap((x, y) -> abs(x - y) / greatest(1, abs(y)), numbers[1], numbers[2])) < 1e-5, length(numbers[1]) = length(numbers[2]) FROM (SELECT [
+    (SELECT groupArrayArray(arrayFlatten(result::Array({{ "Array(Float64)" if "r ->" in query or "r)" in query and "y)" not in query or ", r)" in query else "Float64" }}))) FROM (SELECT {{ query }} AS result FROM tensors ORDER BY i) SETTINGS fuse_tensor_functions = 1),
+    (SELECT groupArrayArray(arrayFlatten(result::Array({{ "Array(Float64)" if "r ->" in query or "r)" in query and "y)" not in query or ", r)" in query else "Float64" }}))) FROM (SELECT {{ query }} AS result FROM tensors ORDER BY i) SETTINGS fuse_tensor_functions = 0)] AS numbers);
+{% endfor %}
+DROP TABLE tensors;

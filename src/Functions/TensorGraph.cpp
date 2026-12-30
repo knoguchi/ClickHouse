@@ -319,6 +319,14 @@ private:
                     diagonals.push_back(std::move(diagonal));
                 }
             }
+            else if (operation.name == "scalar")
+                bindings += fmt::format("({} (scalar {} {}))", value, type_name, operation.number);
+            else if (operation.name == "sub")
+                bindings += fmt::format("({} (add {} (mul {} -1)))", value, operands.at(0), operands.at(1));
+            else if (operation.name == "neg")
+                bindings += fmt::format("({} (mul {} -1))", value, operands.at(0));
+            else if (operation.name == "div")
+                bindings += fmt::format("({} (mul {} (reciprocal {})))", value, operands.at(0), operands.at(1));
             else
                 bindings += fmt::format("({} ({} {}))", value, operation.name, fmt::join(operands, " "));
             values.push_back(std::move(value));
@@ -348,7 +356,7 @@ private:
 FunctionPtr createTensorFunction(String name, std::string_view operation, size_t num_arguments)
 {
     TensorEngine::checkVersion();
-    TensorOperation result{.name = operation, .einsum = nullptr, .operands = {}};
+    TensorOperation result{.name = operation, .einsum = nullptr, .operands = {}, .number = 0};
     for (size_t i = 0; i < num_arguments; ++i)
         result.operands.push_back(i);
     return std::make_shared<FunctionTensorGraph>(std::move(name), num_arguments, TensorOperations{std::move(result)});
@@ -435,6 +443,14 @@ tryGetTensorOperation(const String & function_name, const ColumnsWithTypeAndName
     else
         return {};
     return operation;
+}
+
+std::string_view tryGetElementwiseTensorOperation(std::string_view function_name)
+{
+    static constexpr std::pair<std::string_view, std::string_view> operations[]
+        = {{"plus", "add"}, {"minus", "sub"}, {"multiply", "mul"}, {"divide", "div"}, {"negate", "neg"}, {"exp", "exp"}, {"sqrt", "sqrt"}};
+    const auto * it = std::ranges::find(operations, function_name, [](const auto & operation) { return operation.first; });
+    return it == std::end(operations) ? std::string_view{} : it->second;
 }
 
 FunctionOverloadResolverPtr tryGetTensorArithmetic(std::string_view function_name, const ColumnsWithTypeAndName & arguments)

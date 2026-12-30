@@ -62,6 +62,8 @@
 #include <Functions/FunctionFactory.h>
 #include <Functions/FunctionStreamColumnAccessor.h>
 #include <Functions/grouping.h>
+#include <Functions/TensorGraph.h>
+#include <Functions/TensorLayout.h>
 #include <Storages/StorageJoin.h>
 #include <Storages/StorageProxy.h>
 
@@ -132,6 +134,55 @@ void checkFunctionNodeHasEmptyNullsAction(FunctionNode const & node)
   * `STRING_AGG(DISTINCT x, sep) FILTER (WHERE cond)` is parsed as `STRING_AGGDistinctIf(x, sep, cond)`.
   * Only combinators that keep the separator as the second argument are matched, `-If` appends the condition and `-ArgMin`/`-ArgMax` the key.
   */
+#if USE_TENSOR_ENGINE
+
+/// All arguments of a higher-order function except for the lambda function.
+bool areFloat32Tensors(const DataTypes & argument_types, size_t lambda_argument_index)
+{
+    for (size_t i = 0; i < argument_types.size(); ++i)
+        if (i != lambda_argument_index
+            && !(isTensorType(argument_types[i]) && tryGetTensorLayout(argument_types[i])->element_type == TypeIndex::Float32))
+            return false;
+    return true;
+}
+
+enum class LambdaExpressionKind
+{
+    IndependentOfArguments,
+    /// Consists of functions like `plus` and `exp`, which Tensor Engine computes, of the arguments and other numbers.
+    TensorArithmetic,
+    Other,
+};
+
+LambdaExpressionKind getLambdaExpressionKind(const QueryTreeNodePtr & node, const LambdaArgumentsNode & lambda_arguments)
+{
+    checkStackSize();
+
+    if (const auto * column = node->as<ColumnNode>())
+        return column->getColumnSourceOrNull().get() == &lambda_arguments ? LambdaExpressionKind::TensorArithmetic
+                                                                        : LambdaExpressionKind::IndependentOfArguments;
+
+    bool is_independent = true;
+    bool is_arithmetic = true;
+    const auto * function = node->as<FunctionNode>();
+    const auto & children = function ? function->getArguments().getNodes() : node->getChildren();
+    for (const auto & child : children)
+    {
+        if (!child)
+            continue;
+        const auto kind = getLambdaExpressionKind(child, lambda_arguments);
+        is_independent &= kind == LambdaExpressionKind::IndependentOfArguments;
+        is_arithmetic &= kind != LambdaExpressionKind::Other;
+    }
+    if (is_independent)
+        return LambdaExpressionKind::IndependentOfArguments;
+    if (is_arithmetic && function && function->getFunction() && !tryGetElementwiseTensorOperation(function->getFunctionName()).empty())
+        return LambdaExpressionKind::TensorArithmetic;
+    return LambdaExpressionKind::Other;
+}
+
+#endif
+
 std::optional<size_t> getGroupConcatArgumentsCountWithSeparator(const String & function_name)
 {
     const auto & aliases = GroupConcatImpl<false>::getNameAndAliases();
@@ -3680,6 +3731,20 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
 
                 lambda_to_resolve_typed.getExpression() = lambda_list_node_result->getNodes().front();
             }
+
+#if USE_TENSOR_ENGINE
+            /// The numbers of a tensor keep their type, like in arithmetic with a tensor and a number: `arrayMap(x -> x * 2, tensor)`
+            /// has the type of `tensor * 2`, although the product of `Float32` and an integer is `Float64`.
+            if (function->getName() == "arrayMap"
+                && areFloat32Tensors(argument_types, function_lambda_argument_index)
+                && WhichDataType(lambda_to_resolve_typed.getExpression()->getResultType()).isFloat64()
+                && getLambdaExpressionKind(lambda_to_resolve_typed.getExpression(), lambda_to_resolve_typed.getArguments())
+                    == LambdaExpressionKind::TensorArithmetic)
+            {
+                lambda_to_resolve_typed.getExpression()
+                    = createCastFunction(lambda_to_resolve_typed.getExpression(), make_intrusive<DataTypeFloat32>(), scope.context);
+            }
+#endif
 
             if (arguments_projection_names.at(function_lambda_argument_index) == PROJECTION_NAME_PLACEHOLDER)
             {
