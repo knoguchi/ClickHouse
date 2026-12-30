@@ -429,10 +429,17 @@ public:
 #endif
 
 #if USE_TENSOR_ENGINE
-    /// Replaces nested functions of tensors by one function that computes them as a graph.
+    /// Replaces nested functions of tensors by one function that computes them as a graph. `with_arrays` includes the columns of `Array`,
+    /// whose sizes are only known for each block.
     void fuseTensorFunctions(
+        bool with_arrays = false,
         const UnorderedSetWithMemoryTracking<const Node *> & lazy_executed_nodes = {},
         std::shared_ptr<const ActionsDAG> * unfused_actions_dag = nullptr);
+
+    /// `root` and the nodes below it until those for which `is_argument` is true. These become inputs with the names `0`, `1`, ..., and are
+    /// added to `arguments`. The only output has the name `result`. Constants stay in the expression.
+    static ActionsDAG
+    cloneForArguments(const Node & root, const std::function<bool(const Node &)> & is_argument, NodeRawConstPtrs & arguments);
 
 private:
     void fuseTensorLoops(std::shared_ptr<const ActionsDAG> * unfused_actions_dag);

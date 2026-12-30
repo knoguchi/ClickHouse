@@ -3,6 +3,8 @@
 #include <Common/VectorWithMemoryTracking.h>
 
 #include <limits>
+#include <span>
+#include <string>
 #include <string_view>
 
 namespace DB
@@ -21,11 +23,18 @@ struct EinsumSpec
     Indices output;
     /// The indices that are not in the output: the result is the sum over them.
     Indices contracted;
+    /// Zero for the dimensions of `...`, which have no letters.
     VectorWithMemoryTracking<char> letters;
 
     [[nodiscard]] size_t numIndices() const { return letters.size(); }
+
+    /// The index for messages about errors.
+    [[nodiscard]] std::string getIndexName(size_t index) const { return letters[index] ? std::string(1, letters[index]) : "..."; }
 };
 
-EinsumSpec parseEinsumSpec(std::string_view str);
+/** `ranks` are the numbers of dimensions of the tensors, which tell how many dimensions `...` stands for.
+  * The dimensions of `...` of different tensors are aligned at the end, and a tensor can have fewer of them than the others.
+  */
+EinsumSpec parseEinsumSpec(std::string_view str, std::span<const size_t> ranks);
 
 }

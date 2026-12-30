@@ -15,6 +15,7 @@ namespace Setting
     extern const SettingsUInt64 min_count_to_compile_expression;
     extern const SettingsBool enable_lazy_columns_replication;
     extern const SettingsBool fuse_tensor_functions;
+    extern const SettingsBool fuse_tensor_functions_of_arrays;
 }
 
 ExpressionActionsSettings::ExpressionActionsSettings(const Settings & from, CompileExpressions compile_expressions_)
@@ -28,6 +29,7 @@ ExpressionActionsSettings::ExpressionActionsSettings(const Settings & from, Comp
     short_circuit_function_evaluation_reorder_arguments = from[Setting::short_circuit_function_evaluation_reorder_arguments];
     enable_lazy_columns_replication = from[Setting::enable_lazy_columns_replication];
     fuse_tensor_functions = from[Setting::fuse_tensor_functions];
+    fuse_tensor_functions_of_arrays = from[Setting::fuse_tensor_functions_of_arrays];
 }
 
 ExpressionActionsSettings::ExpressionActionsSettings(ContextPtr from, CompileExpressions compile_expressions_)

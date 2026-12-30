@@ -610,14 +610,22 @@ tryGetEinsumOperation(const ColumnsWithTypeAndName & arguments, const DataTypePt
         return nullptr;
     const TypeIndex element_type = result_shape ? result_shape->element_type : result_type->getTypeId();
     auto operation = std::make_shared<EinsumOperation>();
-    operation->spec = parseEinsumSpec(subscripts->getValue<String>());
-    const auto & inputs = operation->spec.inputs;
-    operation->sizes.assign(operation->spec.numIndices(), 0);
+    VectorWithMemoryTracking<size_t> ranks;
     for (size_t i = 1; i < arguments.size(); ++i)
     {
         /// It is also not a tensor if it is a lambda function.
         const auto shape = tryGetTensorShape(arguments[i].type);
-        if (!shape || (!allow_arrays && shape->hasUnknownSizes()))
+        if (!shape)
+            return nullptr;
+        ranks.push_back(shape->sizes.size());
+    }
+    operation->spec = parseEinsumSpec(subscripts->getValue<String>(), ranks);
+    const auto & inputs = operation->spec.inputs;
+    operation->sizes.assign(operation->spec.numIndices(), 0);
+    for (size_t i = 1; i < arguments.size(); ++i)
+    {
+        const auto shape = tryGetTensorShape(arguments[i].type);
+        if (!allow_arrays && shape->hasUnknownSizes())
             return nullptr;
         const bool is_int8 = allow_arrays && shape->element_type == TypeIndex::Int8 && element_type == TypeIndex::Float32;
         if (!is_int8 && shape->element_type != element_type)
@@ -711,7 +719,7 @@ addStepsToEinsum(const TensorOperation & operation, const VectorWithMemoryTracki
 std::string_view tryGetElementwiseTensorOperation(std::string_view function_name)
 {
     static constexpr std::pair<std::string_view, std::string_view> operations[]
-        = {{"plus", "add"}, {"minus", "sub"}, {"multiply", "mul"}, {"divide", "div"}, {"negate", "neg"}, {"exp", "exp"}, {"sqrt", "sqrt"}};
+        = {{"plus", "add"}, {"minus", "sub"}, {"multiply", "mul"}, {"divide", "div"}, {"negate", "neg"}, {"exp", "exp"}, {"sqrt", "sqrt"}, {"abs", "abs"}};
     const auto * it = std::ranges::find(operations, function_name, [](const auto & operation) { return operation.first; });
     return it == std::end(operations) ? std::string_view{} : it->second;
 }

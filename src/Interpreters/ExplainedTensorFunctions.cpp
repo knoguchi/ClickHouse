@@ -33,6 +33,7 @@ namespace DB
 namespace Setting
 {
     extern const SettingsBool fuse_tensor_functions;
+    extern const SettingsBool fuse_tensor_functions_of_arrays;
 }
 
 namespace
@@ -147,11 +148,11 @@ String getOperators(const ActionsDAG::Node & node)
     return describeTensorOperators(fmt::format("(graph (let* ({}) (output {})))", text.bindings, text.values.back()));
 }
 
-void addCalls(const ActionsDAG & source, bool fuse, VectorWithMemoryTracking<TensorEngineCall> & calls)
+void addCalls(const ActionsDAG & source, bool fuse, bool with_arrays, VectorWithMemoryTracking<TensorEngineCall> & calls)
 {
     auto actions_dag = source.clone();
     if (fuse)
-        actions_dag.fuseTensorFunctions({}, nullptr);
+        actions_dag.fuseTensorFunctions(with_arrays, {}, nullptr);
 
     for (const auto & node : actions_dag.getNodes())
     {
@@ -159,13 +160,13 @@ void addCalls(const ActionsDAG & source, bool fuse, VectorWithMemoryTracking<Ten
         {
             const auto * column = typeid_cast<const ColumnFunction *>(&constant->getDataColumn());
             if (const auto * lambda = column ? typeid_cast<const FunctionExpression *>(column->getFunction().get()) : nullptr)
-                addCalls(lambda->getActionsDAGForSemanticAnalysis(), fuse, calls);
+                addCalls(lambda->getActionsDAGForSemanticAnalysis(), fuse, with_arrays, calls);
             continue;
         }
         if (node.type != ActionsDAG::ActionType::FUNCTION || !node.function_base)
             continue;
         if (const auto * lambda = typeid_cast<const FunctionCapture *>(node.function_base.get()))
-            addCalls(lambda->getActionsDAGForSemanticAnalysis(), fuse, calls);
+            addCalls(lambda->getActionsDAGForSemanticAnalysis(), fuse, with_arrays, calls);
         else if (auto operators = getOperators(node); !operators.empty())
             calls.push_back({node.result_name, std::move(operators)});
     }
@@ -233,7 +234,9 @@ VectorWithMemoryTracking<TensorEngineCall> getTensorEngineCalls(const ActionsDAG
 {
     const auto context = CurrentThread::tryGetQueryContext();
     VectorWithMemoryTracking<TensorEngineCall> calls;
-    addCalls(actions_dag, context && context->getSettingsRef()[Setting::fuse_tensor_functions], calls);
+    addCalls(
+        actions_dag, context && context->getSettingsRef()[Setting::fuse_tensor_functions],
+        context && context->getSettingsRef()[Setting::fuse_tensor_functions_of_arrays], calls);
     return calls;
 }
 

@@ -18,6 +18,7 @@
 #include <Functions/IFunction.h>
 #include <Functions/TensorArgument.h>
 #include <Functions/TensorEngine.h>
+#include <Functions/TensorGraph.h>
 #include <IO/Operators.h>
 #include <Interpreters/castColumn.h>
 #include <Interpreters/fuseTensorFunctions.h>
@@ -294,7 +295,15 @@ std::optional<ProductOfVectors> productOf(const ActionsDAG::Node & node)
     const ColumnConst * subscripts = constantOf(withoutAliases(*node.children[0]));
     if (!subscripts || !isString(node.children[0]->result_type))
         return {};
-    const EinsumSpec spec = parseEinsumSpec(subscripts->getDataAt(0));
+    std::array<size_t, 2> ranks{};
+    for (size_t i = 0; i < ranks.size(); ++i)
+    {
+        const auto shape = tryGetTensorShape(node.children[1 + i]->result_type);
+        if (!shape)
+            return {};
+        ranks[i] = shape->sizes.size();
+    }
+    const EinsumSpec spec = parseEinsumSpec(subscripts->getDataAt(0), ranks);
     for (size_t i = 0; i < 2; ++i)
     {
         const auto & vector = spec.inputs[i];

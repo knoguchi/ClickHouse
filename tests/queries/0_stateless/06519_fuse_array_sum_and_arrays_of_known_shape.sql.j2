@@ -39,14 +39,14 @@ SETTINGS fuse_tensor_functions = {{ fuse }};
     ("softmax((a - b)::FixedArray(4, Float32))", "fused"),
     ("a * arraySum(b)", "fused"),
     ("d * arraySum(a)", "separate"),
-    ("arrayMap(x -> x / arraySum(a), a + b)", "fused"),
+    ("arrayMap(x -> x / arraySum(a * a), a + b)", "fused"),
     ("arraySum(r -> arraySum(r), m * 2)", "fused"),
     ("arraySum(r -> arraySum(x -> x * x, r * b), m * 2)", "fused"),
     ("arraySum(r -> r[1], m * 2)", "fused"),
     ("(a + b) - b", "separate"),
     ("arrayMap(x -> toFloat64(x) * 2, a + b)", "separate"),
     ("arraySum(arrayMap(x -> x * 2, v))", "separate"),
-    ("arraySum(x -> x > 0, a + b)", "separate"),
+    ("arraySum(x -> x > 0, a + b)", "fused"),
     ("(a + b)::FixedArray(4, Float32)", "separate"),
 ] -%}
 SELECT 'Number of additional functions without and with a graph';

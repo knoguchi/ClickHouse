@@ -291,7 +291,7 @@ void calculateRowLayout(const EinsumSpec & spec, const VectorWithMemoryTracking<
             else if (size != dims[dim])
                 throw Exception(ErrorCodes::SIZES_OF_ARRAYS_DONT_MATCH,
                     "Sizes of dimensions for index '{}' in function {} don't match: {} and {}",
-                    spec.letters[subscripts[dim]], function_name, size, dims[dim]);
+                    spec.getIndexName(subscripts[dim]), function_name, size, dims[dim]);
         }
     }
 
@@ -901,25 +901,27 @@ private:
                 "The first argument of function {} must be a constant String with the subscripts, like 'ik,kj->ij'", getName());
 
         EinsumSignature signature;
-        signature.spec = parseEinsumSpec(spec_column->getValue<String>());
-        const auto & spec = signature.spec;
-
         const DataTypeFunction * combiner_type = typeid_cast<const DataTypeFunction *>(arguments[1].type.get());
         signature.has_combiner = combiner_type != nullptr;
         size_t first_tensor = signature.has_combiner ? 2 : 1;
         size_t num_tensors = arguments.size() - first_tensor;
 
-        if (num_tensors != spec.inputs.size())
-            throw Exception(ErrorCodes::NUMBER_OF_ARGUMENTS_DOESNT_MATCH,
-                "The subscripts '{}' of function {} are for {} tensors, but {} tensors are passed",
-                spec_column->getValue<String>(), getName(), spec.inputs.size(), num_tensors);
+        for (size_t i = 0; i < num_tensors; ++i)
+            signature.tensors.push_back(getTensorType(arguments[first_tensor + i].type));
+        VectorWithMemoryTracking<size_t> ranks;
+        for (const auto & tensor : signature.tensors)
+            ranks.push_back(tensor.dims.size());
+        signature.spec = parseEinsumSpec(spec_column->getValue<String>(), ranks);
+        const auto & spec = signature.spec;
 
         signature.static_sizes.assign(spec.numIndices(), std::nullopt);
+        /// An index has the name of its dimensions, if it is the same in all arguments.
+        VectorWithMemoryTracking<std::optional<String>> dimension_names(spec.numIndices());
         DataTypes element_types;
         for (size_t i = 0; i < num_tensors; ++i)
         {
             const auto & argument = arguments[first_tensor + i];
-            auto tensor_type = getTensorType(argument.type);
+            const auto & tensor_type = signature.tensors[i];
             const auto & subscripts = spec.inputs[i];
 
             if (tensor_type.dims.size() != subscripts.size())
@@ -927,20 +929,27 @@ private:
                     "Argument {} of function {} has type {} with {} dimensions, but the subscripts have {} indices for it",
                     first_tensor + i + 1, getName(), argument.type->getName(), tensor_type.dims.size(), subscripts.size());
 
+            const auto names_of_argument = getDimensionNames(argument.type);
             for (size_t dim = 0; dim < subscripts.size(); ++dim)
             {
+                auto & name_of_index = dimension_names[subscripts[dim]];
+                const String name_of_dimension = dim < names_of_argument.size() ? names_of_argument[dim] : "";
+                if (!name_of_index)
+                    name_of_index = name_of_dimension;
+                else if (*name_of_index != name_of_dimension)
+                    name_of_index->clear();
+
                 if (!tensor_type.dims[dim])
                     continue;
                 auto & size = signature.static_sizes[subscripts[dim]];
                 if (size && *size != *tensor_type.dims[dim])
                     throw Exception(ErrorCodes::SIZES_OF_ARRAYS_DONT_MATCH,
                         "Sizes of dimensions for index '{}' in function {} don't match: {} and {}",
-                        spec.letters[subscripts[dim]], getName(), *size, *tensor_type.dims[dim]);
+                        spec.getIndexName(subscripts[dim]), getName(), *size, *tensor_type.dims[dim]);
                 size = tensor_type.dims[dim];
             }
 
             element_types.push_back(tensor_type.element);
-            signature.tensors.push_back(std::move(tensor_type));
         }
 
         bool has_contraction = !spec.contracted.empty();
@@ -976,7 +985,7 @@ private:
         {
             size_t index = spec.output[dim - 1];
             if (is_static)
-                result = make_intrusive<DataTypeFixedArray>(*signature.static_sizes[index], result);
+                result = make_intrusive<DataTypeFixedArray>(*signature.static_sizes[index], result, dimension_names[index].value_or(""));
             else
                 result = make_intrusive<DataTypeArray>(result);
         }
@@ -1398,6 +1407,8 @@ This form is supported only with the analyzer, which rewrites it to the next for
 Each tensor gets as many letters as it has dimensions. The letters after `->` are the dimensions of the result,
 and the result is the sum, over all the other letters, of the product of the elements of the tensors.
 If `->` is omitted, the dimensions of the result are the letters that appear only once, in the alphabetical order.
+`...` stands for all the dimensions without letters, for example, those of a batch: `einsum('...ij,...jk->...ik', a, b)`.
+They are aligned at the end, and must have the same sizes in all tensors that have them.
 A lambda function can be passed after the subscripts to combine the elements of the tensors instead of multiplying them:
 `einsum('ij,ij->ij', (x, y) -> x - y, a, b)`.
 
@@ -1423,6 +1434,7 @@ All arrays of the same dimension of a tensor must have the same size, otherwise 
          "FROM (SELECT [[1, 2], [3, 4]]::FixedArray(2, 2, Float32) AS a, [[5, 6], [7, 8]]::FixedArray(2, 2, Float32) AS b)",
          "[[19,22],[43,50]]\tFixedArray(2, 2, Float32)"},
         {"Matrix multiplication with subscripts", "SELECT einsum('ik,kj->ij', [[1, 2], [3, 4]], [[5, 6], [7, 8]])", "[[19,22],[43,50]]"},
+        {"Matrix multiplication of batches", "SELECT einsum('...ij,...jk->...ik', [[[1, 2], [3, 4]], [[1, 0], [0, 1]]], [[5, 6], [7, 8]])", "[[[19,22],[43,50]],[[5,6],[7,8]]]"},
         {"Dot product", "SELECT einsum((i) -> a[i] * b[i]) FROM (SELECT [1, 2, 3] AS a, [4, 5, 6] AS b)", "32"},
         {"Transposition", "SELECT einsum((i, j) -> a[j][i]) FROM (SELECT [[1, 2, 3], [4, 5, 6]] AS a)", "[[1,4],[2,5],[3,6]]"},
         {"Diagonal and trace", "SELECT einsum((i) -> a[i][i]) AS diagonal, einsum('ii', a) AS trace FROM (SELECT [[1, 2], [3, 4]] AS a)", "[1,4]\t5"},

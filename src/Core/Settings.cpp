@@ -12266,6 +12266,10 @@ Computes nested functions of tensors, for example, `softmax(matmul(x, w) + b)`, 
 `arrayFold` with a tuple of tensors, `UInt32` and growing arrays as the accumulator becomes a loop, whose accumulator stays in the memory of the GPU. In a loop, `tensor[i]` outside of the tensor is an error instead of a default value.
 )", EXPERIMENTAL, \
         {"27.1", false, true, "New setting to compute nested functions of tensors as one graph."}) \
+    DECLARE(Bool, fuse_tensor_functions_of_arrays, false, R"(
+Applies [fuse_tensor_functions](#fuse_tensor_functions) also to columns of `Array(Float32)` and `Array(Float64)`, not only to `FixedArray`. The functions are computed as one graph for the blocks where the arrays of each column have the same size in all rows, and as usual for others.
+)", EXPERIMENTAL, \
+        {"27.1", false, false, "New setting to compute nested functions of columns of `Array` as one graph."}) \
     DECLARE(Bool, allow_experimental_hash_functions, false, R"(
 Has no effect. No hash function currently requires this setting. It is kept so that queries and settings profiles that set it continue to work.
 )", EXPERIMENTAL | FEATURE_GATE) \

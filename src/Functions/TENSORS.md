@@ -64,14 +64,12 @@ The other functions of the graphs outside of loops can also be used, for tensors
 | `einsum('ik,kj->ij', a, b)` | Done, also the trace `einsum('ii', a)` |
 | Regular `Array` with a check of the dimensions | Done |
 | An optimized kernel | Done with TE for floats. Integers have loops in ClickHouse |
-| **`FixedArray` in all functions that work on `Array`** | **Partly. Many accept it, but few are a part of a graph, see below** |
-| Strides: separate streams for groups of coordinates, reading a part of a tensor | Not done |
-| Named dimensions | Not done |
-| `...` in the subscripts of `einsum` | Not done |
-| `FixedArray` in `-ForEach` | Not done |
+| `FixedArray` in all functions that work on `Array` | Done. Those that are a part of a graph are listed below |
+| Strides: separate streams for groups of coordinates, reading a part of a tensor | Done: `FixedArray(1536, Float32, 128)`, and `arraySlice(v, 1, 512)` reads four groups |
+| Named dimensions | Done: in the type, in subscripts, in `dotProduct`; `arrayMap` and `einsum` keep the names |
+| `...` in the subscripts of `einsum` | Done |
+| `FixedArray` in `-ForEach` | Done, the result is an `Array` |
 | Blocks and sliding windows | Not done, the RFC calls them unnecessary for now |
-
-`einsum` alone is not enough for much, so the functions of arrays are the main work that is left.
 
 ## Shapes instead of types
 
@@ -86,7 +84,10 @@ it derives from those of the inputs, and not by the types. For example, `a - b` 
   a `FixedArray` of `Float32`, is not an input of a graph of `Float32`.
 - Loops go by the types, where the size of an `Array` is not known.
 
-Not done: a column of `Array` as an input, with a check at run time that all rows have the same sizes. `einsum` alone does this.
+A column of `Array(Float32)` or `Array(Float64)` can be an input as well, with the setting `fuse_tensor_functions_of_arrays`, which is
+disabled by default because the elements of a graph of `Float32` are rounded to `Float32`. The sizes are known only for each block
+(`FunctionTensorGraphOfArrays`): if they are the same in all rows, the block is computed as a graph, which is kept for the next block of the
+same sizes. Otherwise it is computed as usual. Such functions are not computed between `WHERE` and `GROUP BY` on the GPU, and not in loops.
 
 ## Functions of arrays
 
@@ -105,31 +106,35 @@ These need no change in TE.
 | `arrayReverse`, `reverse`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations` | `gather` | Done, up to 65536 positions |
 | `arrayTranspose`, `arrayFlatten` | `transpose`, `reshape` | Done |
 | `arrayTopK`, `arrayBottomK` | `top_k_values` | Done without a lambda. With one, only in loops |
-| `arrayMaxIndex`, `arrayMinIndex` | `top_k_indices` | Only in loops: the result of a graph outside of them is always a tensor of floats |
+| `arrayMaxIndex`, `arrayMinIndex` | `top_k_indices` | Done |
 | `arrayWithConstant`, `replicate`, `arrayEnumerate` | Constants | Done |
 | `length`, `arrayFlattenedLength` | Constants | Done in lambda functions |
-| `empty`, `notEmpty`, `range` | Constants | Not done |
-| `arrayZip`, `arrayZipUnaligned` | None: several tensors in ClickHouse | Not done |
-| `arrayReduce`, `arrayReduceInRanges` | Those of the aggregate function, if it has any | Not done |
+| `empty`, `notEmpty` | Constants | Done |
+| `arrayReduce`, `arrayReduceInRanges` | Those of the aggregate function | Done for `sum`, `avg`, `min`, `max` |
 
 These are computed as usual: an empty result, the position 0 or one outside of the array, a position or length that is not constant, the
 padding of nested arrays without a given element, and `arrayDifference` of one element.
 
-### New operators in TE
+### Translated to the new operators
+
+These operators were added to TE for the functions of arrays, on the CPU, CUDA and Metal.
 
 | Operators | Functions |
 | --- | --- |
-| Comparison and selection (`equal`, `less`, `where`) | `arrayCount`, `arrayExists`, `arrayAll`, `has`, `notHas`, `hasAll`, `hasAny`, `hasSubstr`, `countEqual`, `indexOf`, `indexOfAssumeSorted`, `array_position`, `arrayFirst`, `arrayLast`, `arrayFirstOrNull`, `arrayLastOrNull`, `arrayFirstIndex`, `arrayLastIndex`, `arrayElementOrNull` |
-| The same, with a mask that goes on with the tensor | `arrayFilter` |
+| `less`, `equal`, `keep` (a value where a mask is not zero, otherwise zero) | `arrayCount`, `arrayExists`, `arrayAll`, `has`, `hasAll`, `hasAny`, `countEqual`, `indexOf`, `arrayFirst`, `arrayLast`, `arrayFirstIndex`, `arrayLastIndex`, and comparisons, `and`, `or`, `not`, `if`, `multiIf` in lambda functions |
+| `max`, `min`, `abs` | `greatest`, `least`, `abs` in lambda functions, `L1Norm`, `L1Distance`, `L1Normalize` |
 | `reduce_max`, `reduce_min` | `arrayMax`, `arrayMin`, `LinfNorm`, `LinfDistance`, `LinfNormalize` |
-| `abs` | `L1Norm`, `L1Distance`, `L1Normalize` and those of `Linf` |
-| Cumulative sum and maximum | `arrayCumSum`, `arrayCumSumNonNegative`, `arrayFill`, `arrayReverseFill` |
-| Sort of values and positions | `arraySort`, `arrayReverseSort`, `arrayPartialSort`, `arrayPartialReverseSort` |
 | `reduce_prod` | `arrayProduct` |
-| Random numbers with a seed as an input | `arrayShuffle`, `arrayPartialShuffle`, `arrayRandomSample`, `randomHadamardTransform`, and the choice of a token by its probability |
+| `cumulative_sum`, `cumulative_max`, `cumulative_min` | `arrayCumSum`, `arrayFill`, `arrayReverseFill` |
+| `top_k` of all elements, `to_uint32` | `arraySort`, `arrayReverseSort`, `arrayPartialSort`, `arrayPartialReverseSort` |
 
-`arrayFilter` keeps the size of the tensor in the graph. The elements are removed when the result becomes a column, and a reduction ignores
-those that the mask excludes.
+`arrayFilter` is a part of a graph under `arraySum`, `arrayAvg`, `arrayMax`, `arrayMin`, `arrayProduct`, `length`, `empty` and `notEmpty`. The
+tensor keeps its size, and the reduction ignores the elements that the mask excludes.
+
+A constant that is not a number of the type of the graph, such as `0.1` in `x < 0.1` for `Float32`, is rounded so that the comparison has the same
+result as in `Float64`. If this is not possible, for example, because the other side is also rounded, the function is computed as usual.
+
+A sum of integers, such as `arraySum(arrayMap(x -> x > 0, a))`, is in a graph only if it cannot be rounded.
 
 ### On the CPU
 
@@ -143,15 +148,24 @@ They are at the end of a pipeline, or the size of the result depends on the data
 - Algorithms of their own: `arrayROCAUC`, `arrayAUCPR`, `arrayNormalizedGini`, `arrayAutocorrelation`, `arrayJaccardIndex`,
   `arraySimilarity`, `arrayLevenshteinDistance`, `arrayLevenshteinDistanceWeighted`, `arrayTreePreorder`.
 - Bits: `arrayPackBitsTo...`, `arrayPackBitGroupsTo...`.
-- Empty arrays: `emptyArray...`.
+- Empty arrays: `emptyArray...`, and `range`.
+- Results with `Nullable`: `arrayFirstOrNull`, `arrayLastOrNull`, `arrayElementOrNull`, `array_position`.
+- Tuples as elements: `arrayZip`, `arrayZipUnaligned`.
+- Random numbers: `arrayShuffle`, `arrayPartialShuffle`, `arrayRandomSample`, `randomHadamardTransform`. The result for a seed is defined by the
+  generator of ClickHouse, and a generator of TE would give another one.
+- `arrayCumSumNonNegative`: the sum starts again at zero, so its rounding depends on every step. As a difference of cumulative operators, it
+  loses more than the last digits.
+- `hasSubstr`, `LpNorm`, `LpDistance` and `LpNormalize`.
+- Sorting and filling by the results of a lambda function inside another lambda function, and the new operators in loops.
+- A count or a position as the argument of an aggregate function on the GPU: the tensors between `WHERE` and `GROUP BY` have floats.
 
 ### Order of the work
 
 1. ClickHouse: derive shapes in the fusion instead of looking at the types, and `arraySum`. Done.
 2. ClickHouse: the `L2` distances and `cosineDistance`, `arraySlice`. Done.
-3. ClickHouse: the rest of the first table. Done, except for the functions that it lists as not done.
-4. TE: comparison and selection, which most of the functions in the second table need. ClickHouse then translates them.
-5. TE: `reduce_max` and `reduce_min`, cumulative operators, sort, random numbers, `reduce_prod`, `abs`.
+3. ClickHouse: the rest of the first table. Done.
+4. TE: comparison and selection. Done, also in ClickHouse.
+5. TE: `reduce_max` and `reduce_min`, cumulative operators, sort, `reduce_prod`, `abs`. Done, also in ClickHouse.
 6. TE: execution plans, see [EXPLAIN](#explain).
 
 ## EXPLAIN
@@ -211,4 +225,4 @@ A graph without products of matrices is computed in batches of rows that fit in 
 
 ## Tests
 
-`06502` to `06525` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522` and `06524` need a GPU.
+`06502` to `06531` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522` and `06524` need a GPU.

@@ -35,6 +35,7 @@ struct ExpressionActionsSettings
 
     bool enable_lazy_columns_replication = false;
     bool fuse_tensor_functions = false;
+    bool fuse_tensor_functions_of_arrays = false;
 };
 
 }

@@ -93,7 +93,7 @@ ExpressionActions::ExpressionActions(
 
 #if USE_TENSOR_ENGINE
     if (settings.fuse_tensor_functions)
-        actions_dag.fuseTensorFunctions(lazy_executed_nodes, uncompiled_actions_dag);
+        actions_dag.fuseTensorFunctions(settings.fuse_tensor_functions_of_arrays, lazy_executed_nodes, uncompiled_actions_dag);
 #endif
 
     UnorderedSetWithMemoryTracking<const ActionsDAG::Node *> reorderable_short_circuit_arguments;
