@@ -823,7 +823,7 @@ struct ContextSharedPart : boost::noncopyable
     mutable ColumnsCachePtr columns_cache TSA_GUARDED_BY(mutex);                      /// Cache of deserialized columns for MergeTree tables.
     mutable UncompressedCachePtr index_uncompressed_cache TSA_GUARDED_BY(mutex);      /// The cache of decompressed blocks for MergeTree indices.
     mutable bool index_uncompressed_cache_enabled TSA_GUARDED_BY(mutex) = false;      /// Whether index_uncompressed_cache should be used.
-    mutable TensorWeightCachePtr tensor_weight_cache TSA_GUARDED_BY(mutex);                           /// Cache of the weights of `tensor_run`.
+    mutable TensorWeightCachePtr tensor_weight_cache TSA_GUARDED_BY(mutex);                           /// Cache of the weights of `tensorGraphEvaluate`.
     mutable VectorSimilarityIndexCachePtr vector_similarity_index_cache TSA_GUARDED_BY(mutex);         /// Cache of deserialized secondary index granules.
     mutable TextIndexTokensCachePtr text_index_tokens_cache TSA_GUARDED_BY(mutex);  /// Cache of deserialized text index tokens.
     mutable TextIndexHeaderCachePtr text_index_header_cache TSA_GUARDED_BY(mutex);  /// Cache of deserialized text index headers.

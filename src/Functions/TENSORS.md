@@ -18,7 +18,7 @@ data type, the subscripts and `einsum`.
 6. A tensor of `UInt8` or `Int8`, for example, an image, is used in the same functions as a tensor of floats. The conversion is not visible
    in SQL. See "Integers" below.
 
-`tensor_run` and `matmul` are for experiments, and are exceptions to the first principle.
+`tensorGraphEvaluate` and `matmul` are for experiments, and are exceptions to the first principle.
 
 ## Who does what
 

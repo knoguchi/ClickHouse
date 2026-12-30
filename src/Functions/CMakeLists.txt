@@ -64,7 +64,7 @@ set(DBMS_FUNCTIONS
     TensorLoopBatches.cpp # tryBatchTensorLoop (Used by TensorLoop.cpp)
     TensorLoop.cpp # createTensorLoopFunction (Used by ActionsDAG::fuseTensorFunctions)
     TensorLayout.cpp # tryGetTensorLayout (Used by GPUTensorStep.cpp)
-    tensor_run.cpp # runTensorModel (Used by TensorLoop.cpp)
+    tensorGraphEvaluate.cpp # runTensorModel (Used by TensorLoop.cpp)
     generateSnowflakeID.cpp
     FunctionGenerateRandomStructure.cpp # FunctionGenerateRandomStructure::generateRandomDataType (Used by StorageGenerateRandom.cpp)
     extractKeyValuePairs.cpp # KeyValuePairExtractor (Used by HivePartitioningUtils.cpp)

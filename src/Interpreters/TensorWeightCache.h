@@ -18,7 +18,7 @@ namespace DB
 
 struct StorageID;
 
-/// A graph that Tensor Engine has loaded with its weights. Defined by the function `tensor_run`.
+/// A graph that Tensor Engine has loaded with its weights. Defined by the function `tensorGraphEvaluate`.
 class TensorModel;
 
 /// The weights of a model, read from a table. Immutable. The memory belongs to the server, not to the query that read them.

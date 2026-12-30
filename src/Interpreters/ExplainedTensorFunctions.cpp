@@ -43,7 +43,7 @@ namespace
 /// Not the functions of arrays, which Tensor Engine computes only as a part of a graph of several functions.
 bool isComputedByTensorEngine(const String & function_name, const DataTypes & arguments)
 {
-    if (function_name == "matmul" || function_name == "tensor_run")
+    if (function_name == "matmul" || function_name == "tensorGraphEvaluate")
         return true;
     if (function_name == "einsum")
         return arguments.size() > 1 && !typeid_cast<const DataTypeFunction *>(arguments[1].get());
@@ -126,7 +126,7 @@ String getOperators(const ActionsDAG::Node & node)
     const String name = base->getName();
     if (!isComputedByTensorEngine(name, base->getArgumentTypes()))
         return {};
-    if (name == "tensor_run")
+    if (name == "tensorGraphEvaluate")
         return describeTensorOperators(assert_cast<const ColumnConst &>(*node.children.at(0)->column).getDataAt(0));
 
     ColumnsWithTypeAndName arguments;

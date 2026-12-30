@@ -58,7 +58,7 @@ namespace ErrorCodes
 namespace
 {
 
-constexpr auto tensor_run_name = "tensor_run";
+constexpr auto tensor_graph_evaluate_name = "tensorGraphEvaluate";
 /// The graph and the table with the weights.
 constexpr size_t num_constant_arguments = 2;
 
@@ -202,7 +202,7 @@ ModelPtr getModel(std::string_view graph, TensorWeightsPtr weights)
     /// On the CPU, a model has rearranged copies of the weights, which the size of the cache of the weights does not include.
     /// They are released with the query.
     if (!TensorEngine::uses_gpu)
-        result->model = std::make_shared<const TensorModel>(tensor_run_name, graph, *result->weights);
+        result->model = std::make_shared<const TensorModel>(tensor_graph_evaluate_name, graph, *result->weights);
     else
     {
         /// The memory belongs to the server, like the weights.
@@ -213,7 +213,7 @@ ModelPtr getModel(std::string_view graph, TensorWeightsPtr weights)
         const std::lock_guard lock(last.mutex);
         if (!last.model || last.graph != graph)
         {
-            auto model = makeServerOwned<const TensorModel>(tensor_run_name, graph, *result->weights);
+            auto model = makeServerOwned<const TensorModel>(tensor_graph_evaluate_name, graph, *result->weights);
             last.graph = graph;
             previous = std::exchange(last.model, std::move(model));
         }
@@ -589,12 +589,12 @@ Columns runTensorModel(
 namespace
 {
 
-class ExecutableFunctionTensorRun final : public IExecutableFunction
+class ExecutableFunctionTensorGraphEvaluate final : public IExecutableFunction
 {
 public:
-    explicit ExecutableFunctionTensorRun(ModelPtr model_) : model(std::move(model_)) {}
+    explicit ExecutableFunctionTensorGraphEvaluate(ModelPtr model_) : model(std::move(model_)) {}
 
-    String getName() const override { return tensor_run_name; }
+    String getName() const override { return tensor_graph_evaluate_name; }
     bool useDefaultImplementationForNulls() const override { return false; }
     /// The default implementation computes a row even for the header of a block, that is, while the query is being planned.
     bool useDefaultImplementationForConstants() const override { return false; }
@@ -618,15 +618,15 @@ private:
     const ModelPtr model;
 };
 
-class FunctionTensorRun final : public IFunctionBase
+class FunctionTensorGraphEvaluate final : public IFunctionBase
 {
 public:
-    FunctionTensorRun(ModelPtr model_, DataTypes argument_types_, DataTypePtr result_type_)
+    FunctionTensorGraphEvaluate(ModelPtr model_, DataTypes argument_types_, DataTypePtr result_type_)
         : model(std::move(model_)), argument_types(std::move(argument_types_)), result_type(std::move(result_type_))
     {
     }
 
-    String getName() const override { return tensor_run_name; }
+    String getName() const override { return tensor_graph_evaluate_name; }
     const DataTypes & getArgumentTypes() const override { return argument_types; }
     const DataTypePtr & getResultType() const override { return result_type; }
 
@@ -639,7 +639,7 @@ public:
 
     ExecutableFunctionPtr prepare(const ColumnsWithTypeAndName &) const override
     {
-        return std::make_unique<ExecutableFunctionTensorRun>(model);
+        return std::make_unique<ExecutableFunctionTensorGraphEvaluate>(model);
     }
 
 private:
@@ -648,19 +648,19 @@ private:
     const DataTypePtr result_type;
 };
 
-/// `tensor_run(graph, weights_table, inputs...)` computes, in every row, the outputs of a graph from its inputs and the shared weights.
-class TensorRunOverloadResolver final : public IFunctionOverloadResolver, WithContext
+/// `tensorGraphEvaluate(graph, weights_table, inputs...)` computes, in every row, the outputs of a graph from its inputs and the shared weights.
+class TensorGraphEvaluateOverloadResolver final : public IFunctionOverloadResolver, WithContext
 {
 public:
-    static constexpr auto name = tensor_run_name;
+    static constexpr auto name = tensor_graph_evaluate_name;
 
     static FunctionOverloadResolverPtr create(ContextPtr context_)
     {
         TensorEngine::checkVersion();
-        return std::make_unique<TensorRunOverloadResolver>(std::move(context_));
+        return std::make_unique<TensorGraphEvaluateOverloadResolver>(std::move(context_));
     }
 
-    explicit TensorRunOverloadResolver(ContextPtr context_) : WithContext(context_) {}
+    explicit TensorGraphEvaluateOverloadResolver(ContextPtr context_) : WithContext(context_) {}
 
     String getName() const override { return name; }
     bool isVariadic() const override { return true; }
@@ -739,7 +739,7 @@ public:
                 TensorType{TensorEngine::getElementType(result.dtype), Shape(result.shape, result.shape + result.rank)}.getDataType());
         }
 
-        return std::make_unique<FunctionTensorRun>(std::move(model), std::move(argument_types), make_intrusive<DataTypeTuple>(output_types));
+        return std::make_unique<FunctionTensorGraphEvaluate>(std::move(model), std::move(argument_types), make_intrusive<DataTypeTuple>(output_types));
     }
 
 private:
@@ -766,7 +766,7 @@ private:
 
 }
 
-REGISTER_FUNCTION(TensorRun)
+REGISTER_FUNCTION(TensorGraphEvaluate)
 {
     FunctionDocumentation::Description description = R"(
 Computes a graph of tensor operations, for example, a machine learning model, in every row.
@@ -795,7 +795,7 @@ The types of the outputs depend on the graph, so the graph must be a literal, no
 
 The inputs cannot be `NULL`. The function requires the setting [`allow_experimental_fixed_array_type`](/reference/settings/session-settings#allow_experimental_fixed_array_type).
     )";
-    FunctionDocumentation::Syntax syntax = "tensor_run(graph, weights_table, input1, ...)";
+    FunctionDocumentation::Syntax syntax = "tensorGraphEvaluate(graph, weights_table, input1, ...)";
     FunctionDocumentation::Arguments arguments = {
         {"graph", "The graph. A constant.", {"String"}},
         {"weights_table", "The name of the table with the weights, optionally with the database: `database.table`. A constant.", {"String"}},
@@ -810,7 +810,7 @@ SET allow_experimental_fixed_array_type = 1;
 CREATE TABLE weights (position UInt32, tensor Array(Float32)) ENGINE = MergeTree ORDER BY position;
 INSERT INTO weights VALUES (0, [1, 0, 0, 1, 1, 1]);
 
-SELECT tensor_run('
+SELECT tensorGraphEvaluate('
 (graph
     (per_row x Float32)
     (shared w Float32 (3 2))
@@ -827,7 +827,7 @@ SELECT tensor_run('
     FunctionDocumentation::Category category = FunctionDocumentation::Category::MachineLearning;
     FunctionDocumentation documentation = {description, syntax, arguments, {}, returned_value, examples, introduced_in, category};
 
-    factory.registerFunction<TensorRunOverloadResolver>(documentation);
+    factory.registerFunction<TensorGraphEvaluateOverloadResolver>(documentation);
 }
 
 }

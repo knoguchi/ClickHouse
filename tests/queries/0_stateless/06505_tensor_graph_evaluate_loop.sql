@@ -8,7 +8,7 @@ CREATE TABLE weights (position UInt32, tensor Array(Float32)) ENGINE = MergeTree
 INSERT INTO weights VALUES (0, [2, 0, 0, 2]);
 
 SELECT 'The number of steps differs between rows';
-SELECT number, tensor_run('
+SELECT number, tensorGraphEvaluate('
 (graph
   (per_row x Float32)
   (per_row stop UInt32)
@@ -32,16 +32,16 @@ SELECT number, tensor_run('
 FROM numbers(6) ORDER BY number;
 
 SELECT 'A loop can be cancelled';
-SELECT tensor_run('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 4000000000 ((y x)) (next (matmul y w)) (collect (slice y 0 0 0))))',
+SELECT tensorGraphEvaluate('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 4000000000 ((y x)) (next (matmul y w)) (collect (slice y 0 0 0))))',
     'weights', [[0, 0]]::FixedArray(1, 2, Float32)) SETTINGS max_execution_time = 0.5; -- { serverError TIMEOUT_EXCEEDED }
 
 SELECT 'Errors';
 -- The slice is out of the tensor, which is known from the types here, and only from the data there.
-SELECT tensor_run('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 3 ((y x)) (next (matmul y w)) (collect (slice y 0 (size x 1) 1))))',
+SELECT tensorGraphEvaluate('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 3 ((y x)) (next (matmul y w)) (collect (slice y 0 (size x 1) 1))))',
     'weights', [[0, 0]]::FixedArray(1, 2, Float32)); -- { serverError BAD_ARGUMENTS }
-SELECT tensor_run('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 3 ((y x)) (next (matmul y w)) (collect (slice y 0 (size x 1) 1))))',
+SELECT tensorGraphEvaluate('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 3 ((y x)) (next (matmul y w)) (collect (slice y 0 (size x 1) 1))))',
     'weights', [[0, 0]]::Array(Array(Float32))); -- { serverError BAD_ARGUMENTS }
-SELECT tensor_run('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 3 ((y x)) (next y) (collect y)))',
+SELECT tensorGraphEvaluate('(graph (per_row x Float32) (shared w Float32 (2 2)) (loop 3 ((y x)) (next y) (collect y)))',
     'weights', [[0, 0]]::FixedArray(1, 2, Float32)); -- { serverError BAD_ARGUMENTS }
 
 DROP TABLE weights;
