@@ -1,0 +1,48 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+-- `arraySum` between a filter and an aggregation is computed without leaving the GPU. Its result is a `Float64` in the query.
+-- Every query runs on the GPU and then on the CPU, with the same rounded results in the reference.
+
+SET allow_experimental_fixed_array_type = 1;
+SET max_bytes_ratio_before_external_group_by = 0;
+SET log_queries = 1;
+-- The GPU does not take a read distributed across replicas.
+SET enable_parallel_replicas = 0, automatic_parallel_replicas_mode = 0;
+
+DROP TABLE IF EXISTS gpu_tensors;
+CREATE TABLE gpu_tensors (id UInt64, k UInt8, flag UInt8, x Float32, v FixedArray(3, Float32), m FixedArray(2, 3, Float32), d FixedArray(3, Float64)) ENGINE = MergeTree ORDER BY id
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, ratio_of_defaults_for_sparse_serialization = 1;
+INSERT INTO gpu_tensors SELECT
+    number, number % 3, number % 10, (number % 11) / 11, [number % 7 / 7, 1, number % 5 / 5], [[number % 3, 1, 0], [number % 4, number % 2, 1]], [number % 7, 1, number % 5]
+FROM numbers(100000);
+
+{% set queries = [
+    ("sum", "sum(arraySum(v)), avg(arraySum(v * 2))", 1),
+    ("norm", "sum(arraySum(e -> e * e, v - b)), avg(arraySum((e, g) -> e * g, v, b) * 2 + x)", 1),
+    ("matrix", "sum(arraySum(r -> arraySum(r), m * 2)), avg(arraySum(softmax(einsum('ij,j->i', m, v))))", 1),
+    ("float64", "sum(arraySum(d * 2))", 0),
+] -%}
+{% for name, query, is_on_gpu in queries -%}
+{% for is_gpu in [1, 0] -%}
+SELECT '{{ name }}, {{ "GPU" if is_gpu else "CPU" }}';
+WITH [0.5, -0.5, 1]::FixedArray(3, Float32) AS b
+SELECT k, count(), arrayMap(x -> round(x, 1), [{{ query }}]) FROM gpu_tensors WHERE flag < 3 GROUP BY k ORDER BY k
+SETTINGS allow_experimental_gpu_aggregation = {{ is_gpu }}{% if is_gpu %}, log_comment = '06520_gpu_sum_{{ name }}'{% endif %};
+{% endfor -%}
+{% endfor -%}
+
+SYSTEM FLUSH LOGS query_log;
+
+SELECT 'aggregated on the GPU as expected, if there is one';
+SELECT
+    log_comment,
+    (ProfileEvents['GPUAggregationBatches'] > 0) = (log_comment != '06520_gpu_sum_float64')
+        OR (SELECT value != '1' FROM system.build_options WHERE name = 'USE_GPU')
+FROM system.query_log
+WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE '06520\_gpu\_sum\_%'
+    AND event_date >= yesterday()
+ORDER BY log_comment, event_time_microseconds DESC
+LIMIT 1 BY log_comment;
+
+DROP TABLE gpu_tensors;

@@ -150,6 +150,12 @@ struct TensorShape
 /// Null if the elements are not `Float32`, `Float64` or `Int8`, if there are no dimensions, or if there are too many or too large ones.
 std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type);
 
+/// A `FixedArray` of the shape, or a number if there are no dimensions. All sizes must be known.
+DataTypePtr makeTensorType(const TensorShape & shape);
+
+/// The sum over the last of the dimensions, without the operand. Null if Tensor Engine does not support it with the unknown sizes.
+std::optional<TensorOperation> tryGetTensorSum(const VectorWithMemoryTracking<UInt64> & sizes);
+
 /// The operation, without operands, that a function computes, for example, `add` for `plus` with a tensor as the result.
 /// Its operands are the arguments, except for the subscripts of `einsum`, the first one.
 /// With `allow_arrays`, the dimensions can also be an `Array`, whose size is not known.
@@ -174,7 +180,11 @@ std::string_view tryGetElementwiseTensorOperation(std::string_view function_name
 FunctionOverloadResolverPtr tryGetTensorArithmetic(std::string_view function_name, const ColumnsWithTypeAndName & arguments);
 
 /// A function that computes all operations at once. Its result is the result of the last one.
-FunctionBasePtr createTensorGraphFunction(TensorOperations operations, const ColumnsWithTypeAndName & arguments);
+/// The graph takes arguments of `tensor_types` and gives a result of `tensor_result_type`. The arguments and `result_type` can also be an
+/// `Array` with the same sizes in all rows, and have elements of another type.
+FunctionBasePtr createTensorGraphFunction(
+    TensorOperations operations, const ColumnsWithTypeAndName & arguments, const DataTypes & tensor_types,
+    const DataTypePtr & tensor_result_type, const DataTypePtr & result_type);
 
 /// Computes all operations at once for tensors and numbers of `Float32` in the memory of the GPU.
 class TensorGraphOnGPU : private boost::noncopyable

@@ -149,12 +149,14 @@ struct DeviceDAG
 {
     CompileDAG dag;
     std::vector<NameAndTypePair> columns;
+    /// The types that the expression expects. A computed column of `Float32` can be a `Float64` in the expression.
+    DataTypes types;
 };
 
 std::optional<DeviceDAG> deviceDAGOf(const ActionsDAG::Node & root, String & refusal, const GPUComputedInput & computed_input)
 {
     ActionsDAG::NodeRawConstPtrs inputs;
-    DeviceDAG result{.dag = getCompilableDAG(&root, inputs, {}), .columns = {}};
+    DeviceDAG result{.dag = getCompilableDAG(&root, inputs, {}), .columns = {}, .types = {}};
 
     for (const auto * input : inputs)
     {
@@ -164,6 +166,7 @@ std::optional<DeviceDAG> deviceDAGOf(const ActionsDAG::Node & root, String & ref
             if (auto computed = computed_input(node))
             {
                 result.columns.push_back(std::move(*computed));
+                result.types.push_back(node.result_type);
                 continue;
             }
         }
@@ -176,6 +179,7 @@ std::optional<DeviceDAG> deviceDAGOf(const ActionsDAG::Node & root, String & ref
         else
         {
             result.columns.emplace_back(node.result_name, node.result_type);
+            result.types.push_back(node.result_type);
             continue;
         }
         return {};
@@ -226,7 +230,10 @@ void emitKernel(llvm::Module & module, const DeviceDAG & device_dag, const DataT
     {
         const DataTypePtr & type = device_dag.columns[i].type;
         llvm::Type * element = toNativeType(builder, type);
-        values.emplace_back(builder.CreateLoad(element, builder.CreateInBoundsGEP(element, kernel->getArg(static_cast<unsigned>(i)), row)), type);
+        llvm::Value * loaded = builder.CreateLoad(element, builder.CreateInBoundsGEP(element, kernel->getArg(static_cast<unsigned>(i)), row));
+        if (!type->equals(*device_dag.types[i]))
+            loaded = nativeCast(builder, type, loaded, device_dag.types[i]);
+        values.emplace_back(loaded, device_dag.types[i]);
     }
     /// The same code that the CPU's JIT emits for one row.
     llvm::Value * value = device_dag.dag.compile(builder, values).value;

@@ -32,6 +32,7 @@
 #include <limits>
 #include <mutex>
 #include <optional>
+#include <ranges>
 
 
 namespace DB
@@ -361,6 +362,44 @@ private:
     mutable VectorWithMemoryTracking<ModelPtr> models;
 };
 
+/// A graph for arguments and a result of other types, which are converted.
+class FunctionConvertedTensorGraph final : public IFunction
+{
+public:
+    FunctionConvertedTensorGraph(FunctionBasePtr graph_, DataTypePtr result_type_) : graph(std::move(graph_)), result_type(std::move(result_type_)) { }
+
+    String getName() const override { return graph->getName(); }
+    size_t getNumberOfArguments() const override { return graph->getArgumentTypes().size(); }
+    bool useDefaultImplementationForConstants() const override { return true; }
+    bool useDefaultImplementationForReplicatedColumns() const override { return false; }
+    bool useDefaultImplementationForFixedArray() const override { return false; }
+    bool isSuitableForShortCircuitArgumentsExecution(const DataTypesWithConstInfo & /*arguments*/) const override { return true; }
+    DataTypePtr getReturnTypeImpl(const DataTypes & /*arguments*/) const override { return result_type; }
+
+    ColumnPtr executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr &, size_t input_rows_count) const override
+    {
+        if (input_rows_count == 0)
+            return result_type->createColumn();
+
+        ColumnsWithTypeAndName tensors = arguments;
+        for (size_t i = 0; i < tensors.size(); ++i)
+        {
+            const auto & type = graph->getArgumentTypes()[i];
+            if (tensors[i].type->equals(*type))
+                continue;
+            tensors[i].column = castColumn({tensors[i].column->convertToFullColumnIfReplicated(), tensors[i].type, tensors[i].name}, type);
+            tensors[i].type = type;
+        }
+        const auto & tensor_type = graph->getResultType();
+        auto result = graph->execute(tensors, tensor_type, input_rows_count, /*dry_run=*/ false);
+        return tensor_type->equals(*result_type) ? result : castColumn({result, tensor_type, ""}, result_type);
+    }
+
+private:
+    const FunctionBasePtr graph;
+    const DataTypePtr result_type;
+};
+
 FunctionPtr createTensorFunction(String name, std::string_view operation, size_t num_arguments)
 {
     TensorEngine::checkVersion();
@@ -478,6 +517,39 @@ std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type)
         max_elements /= size;
     }
     return shape;
+}
+
+DataTypePtr makeTensorType(const TensorShape & shape)
+{
+    DataTypePtr type = getNumberType(shape.element_type);
+    for (UInt64 size : shape.sizes | std::views::reverse)
+        type = make_intrusive<DataTypeFixedArray>(size, type);
+    return type;
+}
+
+std::optional<TensorOperation> tryGetTensorSum(const VectorWithMemoryTracking<UInt64> & sizes)
+{
+    if (sizes.empty())
+        return {};
+    auto einsum = std::make_shared<EinsumOperation>();
+    auto & spec = einsum->spec;
+    auto & indices = spec.inputs.emplace_back();
+    for (size_t i = 0; i < sizes.size(); ++i)
+    {
+        indices.push_back(i);
+        /// The indices have no letters in the query.
+        spec.letters.push_back(0);
+    }
+    spec.output.assign(indices.begin(), indices.end() - 1);
+    spec.contracted.push_back(indices.back());
+    static_assert(EinsumSpec::UNKNOWN_SIZE == TensorShape::UNKNOWN_SIZE);
+    einsum->sizes.assign(sizes.begin(), sizes.end());
+    einsum->options.broadcast_batch = true;
+    if (!isEinsumSupported(spec, einsum->sizes) || !makeEinsumGraph(spec, einsum->sizes, {""}, "", einsum->options).is_supported)
+        return {};
+    TensorOperation operation;
+    operation.einsum = std::move(einsum);
+    return operation;
 }
 
 namespace
@@ -627,13 +699,33 @@ FunctionOverloadResolverPtr tryGetTensorArithmetic(std::string_view function_nam
     return std::make_shared<FunctionToOverloadResolverAdaptor>(createTensorFunction(String(function_name), operation, 2));
 }
 
-FunctionBasePtr createTensorGraphFunction(TensorOperations operations, const ColumnsWithTypeAndName & arguments)
+FunctionBasePtr createTensorGraphFunction(
+    TensorOperations operations, const ColumnsWithTypeAndName & arguments, const DataTypes & tensor_types,
+    const DataTypePtr & tensor_result_type, const DataTypePtr & result_type)
 {
     if (operations.empty())
         throw Exception(ErrorCodes::LOGICAL_ERROR, "A graph of tensors has no operations");
     TensorEngine::checkVersion();
-    return FunctionToOverloadResolverAdaptor(std::make_shared<FunctionTensorGraph>("tensorGraph", arguments.size(), std::move(operations)))
-        .build(arguments);
+
+    ColumnsWithTypeAndName tensors = arguments;
+    bool is_converted = !result_type->equals(*tensor_result_type);
+    for (size_t i = 0; i < tensors.size(); ++i)
+    {
+        if (tensors[i].type->equals(*tensor_types[i]))
+            continue;
+        tensors[i].type = tensor_types[i];
+        tensors[i].column = nullptr;
+        is_converted = true;
+    }
+    auto graph = FunctionToOverloadResolverAdaptor(
+        std::make_shared<FunctionTensorGraph>("tensorGraph", arguments.size(), std::move(operations))).build(tensors);
+    if (!graph->getResultType()->equals(*tensor_result_type))
+        throw Exception(
+            ErrorCodes::LOGICAL_ERROR, "Unexpected type of a graph of tensors: {}, expected {}",
+            graph->getResultType()->getName(), tensor_result_type->getName());
+    if (!is_converted)
+        return graph;
+    return FunctionToOverloadResolverAdaptor(std::make_shared<FunctionConvertedTensorGraph>(std::move(graph), result_type)).build(arguments);
 }
 
 struct TensorGraphOnGPU::Impl

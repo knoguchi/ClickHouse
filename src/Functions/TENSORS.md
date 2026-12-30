@@ -13,7 +13,8 @@ data type, the subscripts and `einsum`.
 3. ClickHouse translates SQL to a graph at the beginning and makes columns of the result at the end. TE computes everything between.
 4. A function belongs in the graph if it can occur in the middle of a pipeline. One function in the middle that runs on the CPU costs a
    transfer in both directions, however fast it is.
-5. Tensors of floats keep the type of their elements. `Float32` does not become `Float64`.
+5. Tensors of floats keep the type of their elements. `Float32` does not become `Float64`. This includes the values in a graph for which
+   the functions of `Array` have elements of `Float64`, so the sum of `arraySum` is rounded to `Float32` in a graph of `Float32`.
 
 `tensor_run` and `matmul` are for experiments, and are exceptions to the first principle.
 
@@ -29,7 +30,7 @@ data type, the subscripts and `einsum`.
 
 ## What is a graph today
 
-- **Nested functions** (`fuseTensorFunctions.cpp`): `einsum`, `matmul`, `softmax`, `arrayMap`, `exp`, `sqrt`, `negate` and `+ - * /` of
+- **Nested functions** (`fuseTensorFunctions.cpp`): `einsum`, `matmul`, `softmax`, `arrayMap`, `arraySum`, `exp`, `sqrt`, `negate` and `+ - * /` of
   tensors become one function. `arrayFold` over constant arrays is unrolled into it.
 - **Loops** (`TensorLoop.cpp`): `arrayFold` with a tuple as the accumulator. The states, for example a KV cache, stay on the GPU from step
   to step. `TensorLoopBatches.cpp` computes several steps at once, for example all tokens of a prompt.
@@ -68,16 +69,19 @@ A loop also accepts these functions, only in the given forms:
 
 `einsum` alone is not enough for much, so the functions of arrays are the main work that is left.
 
-## Next: shapes instead of types
+## Shapes instead of types
 
-Today, except in loops, a graph ends where the type of an intermediate result is not a `FixedArray`. `arrayReverse` returns an `Array`,
-so what follows is computed outside of the graph, although the size is known.
+The type matters only where a value returns to a column. Inside of the graph everything is a tensor. So the fusion goes by the shapes, which
+it derives from those of the inputs, and not by the types. For example, `a - b` of two `FixedArray` is an `Array(Float64)`, and
+`arraySum(x -> x * x, a - b)` is still one graph.
 
-The type matters only where a value returns to a column. Inside of the graph everything is a tensor. So the fusion should derive the shapes
-from those of the inputs, and go on as long as they are known. Loops already do this for `arrayConcat`.
+- The types that the functions of arrays return do not change. The result of a graph is converted to the type of the function.
+- A constant `Array` has a known shape.
+- If something outside of the graph uses an `Array(Float64)` that a graph would compute in `Float32`, it is computed as usual, so that it
+  does not lose digits.
+- Loops go by the types, where the size of an `Array` is not known.
 
-- The types that the functions of arrays return do not have to change.
-- A column of `Array` can be an input as well, if a check at run time finds that all rows have the same sizes. `einsum` already does this.
+Not done: a column of `Array` as an input, with a check at run time that all rows have the same sizes. `einsum` alone does this.
 
 ## Functions of arrays
 
@@ -89,7 +93,7 @@ These need no change in TE.
 
 | Functions | Operators |
 | --- | --- |
-| `arraySum`, `arrayAvg`, `arrayDotProduct` | `reduce_sum`, `matmul` |
+| `arraySum` (done), `arrayAvg`, `arrayDotProduct` | `reduce_sum`, `matmul` |
 | `arrayMaxIndex`, `arrayMinIndex`, `arrayTopK`, `arrayBottomK` | `top_k_indices`, `top_k_values` |
 | `arraySlice`, `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayRotateLeft`, `arrayRotateRight` | `slice`, `concat` |
 | `arrayReverse`, `reverse`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations`, `arrayElement` | `gather` |
@@ -132,8 +136,8 @@ They are at the end of a pipeline, or the size of the result depends on the data
 
 ### Order of the work
 
-1. ClickHouse: derive shapes in the fusion instead of looking at the types.
-2. ClickHouse: `arraySum`, the `L2` distances and `cosineDistance`, `arraySlice`, then the rest of the first table.
+1. ClickHouse: derive shapes in the fusion instead of looking at the types, and `arraySum`. Done.
+2. ClickHouse: the `L2` distances and `cosineDistance`, `arraySlice`, then the rest of the first table.
 3. TE: comparison and selection, which most of the functions in the second table need. ClickHouse then translates them.
 4. TE: `reduce_max` and `reduce_min`, cumulative operators, sort, random numbers, `reduce_prod`, `abs`.
 
@@ -155,4 +159,4 @@ Most of the 0.25 s is the analysis and the planning of the query, which gives na
 
 ## Tests
 
-`06502` to `06518` in `tests/queries/0_stateless`. `06503`, `06509` and `06511` need a GPU.
+`06502` to `06520` in `tests/queries/0_stateless`. `06503`, `06509`, `06511` and `06520` need a GPU.

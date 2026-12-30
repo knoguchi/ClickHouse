@@ -1,0 +1,98 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+DROP TABLE IF EXISTS tensors;
+CREATE TABLE tensors (i Int32, f Float32, a FixedArray(4, Float32), b FixedArray(4, Float32), m FixedArray(3, 4, Float32), d FixedArray(4, Float64), e FixedArray(4, Float64), v Array(Float64)) ENGINE = Memory SETTINGS allow_experimental_fixed_array_type = 1;
+INSERT INTO tensors SELECT
+    number,
+    number / 1000,
+    arrayMap(x -> sin(number * 4 + x), range(4)),
+    arrayMap(x -> cos(number * 4 + x), range(4)),
+    arrayMap(x -> arrayMap(y -> sin(number + x * 4 + y), range(4)), range(3)),
+    arrayMap(x -> sin(number * 4 + x), range(4)),
+    arrayMap(x -> cos(number * 4 + x), range(4)),
+    range(number % 5)
+FROM numbers(5000);
+
+SELECT 'Known values, and the types do not depend on the graph';
+{% for fuse in [1, 0] -%}
+WITH materialize([1, 4]::FixedArray(2, Float32)) AS x, materialize([[1, 2], [3, 4]]::FixedArray(2, 2, Float32)) AS w, materialize([1, 4]::FixedArray(2, Float64)) AS y
+SELECT arraySum(x + 1) AS r1, arraySum(e -> e * e, x * 2) AS r2, arraySum((p, q) -> p * q, x + 1, x * 2) AS r3, arrayMap(r -> toFloat32(arraySum(r)), w + 1) AS r4,
+    arrayMap(e -> e * 2, y - (y + 1)) AS r5, arraySum((p, q) -> p * q, y + 1, [10., 20.]) AS r6, softmax(y - y) AS r7,
+    toTypeName(r1), toTypeName(r2), toTypeName(r4), toTypeName(r5), toTypeName(r7)
+SETTINGS fuse_tensor_functions = {{ fuse }};
+{% endfor %}
+{% set queries = [
+    ("arraySum(a + b)", "fused"),
+    ("arraySum(d * e)", "fused"),
+    ("arraySum(x -> x * x, a + b)", "fused"),
+    ("arraySum((x, y) -> x * y, a + b, b * 2)", "fused"),
+    ("arraySum(x -> x * f + i, a + b)", "fused"),
+    ("arraySum(x -> x * x, a - b) + arraySum(a * b)", "fused"),
+    ("arraySum(softmax(einsum('k,jk->j', a, m)))", "fused"),
+    ("arraySum(x -> x * x, d - e)", "fused"),
+    ("softmax(d - e)", "fused"),
+    ("arrayMap(x -> x * x, d - e)", "fused"),
+    ("einsum('k,k->', d - e, e)", "fused"),
+    ("(d - e) - (d * e)", "fused"),
+    ("arraySum((x, y) -> x * y, d + e, [1., 2., 3., 4.])", "fused"),
+    ("softmax((a - b)::FixedArray(4, Float32))", "fused"),
+    ("a * arraySum(b)", "fused"),
+    ("d * arraySum(a)", "separate"),
+    ("arrayMap(x -> x / arraySum(a), a + b)", "fused"),
+    ("arraySum(r -> arraySum(r), m * 2)", "fused"),
+    ("arraySum(r -> arraySum(x -> x * x, r * b), m * 2)", "fused"),
+    ("arraySum(r -> r[1], m * 2)", "separate"),
+    ("(a + b) - b", "separate"),
+    ("arrayMap(x -> toFloat64(x) * 2, a + b)", "separate"),
+    ("arraySum(arrayMap(x -> x * 2, v))", "separate"),
+    ("arraySum(x -> x > 0, a + b)", "separate"),
+    ("(a + b)::FixedArray(4, Float32)", "separate"),
+] -%}
+SELECT 'Number of additional functions without and with a graph';
+{% for query, kind in queries -%}
+SELECT ignore({{ query }}) FROM tensors FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = 0, log_comment = 'array_sum_{{ "%02d" | format(loop.index) }}_0';
+SELECT ignore({{ query }}) FROM tensors FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = 1, log_comment = 'array_sum_{{ "%02d" | format(loop.index) }}_1';
+{% endfor -%}
+SYSTEM FLUSH LOGS query_log;
+SELECT number, if(functions[1] = functions[2], 'separate', 'fused') = expected
+FROM
+(
+    SELECT toUInt8(splitByChar('_', log_comment)[3]) AS number, arrayMap(x -> x.2, arraySort(groupArray((log_comment, ProfileEvents['FunctionExecute'])))) AS functions,
+        [{% for query, kind in queries %}'{{ kind }}'{{ ", " if not loop.last }}{% endfor %}][number] AS expected
+    FROM system.query_log
+    WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'array_sum_%'
+    GROUP BY number
+)
+ORDER BY number;
+
+SELECT 'The same results with and without a graph, except for rounding';
+{% for query, kind in queries -%}
+SELECT arrayMax(arrayMap((x, y) -> abs(x - y) / greatest(1, abs(y)), numbers[1], numbers[2])) < 1e-5, length(numbers[1]) = length(numbers[2]) FROM (SELECT [
+    (SELECT groupArrayArray(arrayFlatten([result])::Array(Float64)) FROM (SELECT {{ query }} AS result FROM tensors ORDER BY i) SETTINGS fuse_tensor_functions = 1),
+    (SELECT groupArrayArray(arrayFlatten([result])::Array(Float64)) FROM (SELECT {{ query }} AS result FROM tensors ORDER BY i) SETTINGS fuse_tensor_functions = 0)] AS numbers);
+{% endfor %}
+SELECT 'Different sizes';
+SELECT arraySum((x, y) -> x * y, a + b, [1., 2.]::FixedArray(2, Float32)) FROM tensors FORMAT Null; -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+SELECT arraySum((x, y) -> x * y, d + e, [1., 2.]) FROM tensors FORMAT Null; -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+
+SELECT 'In a loop';
+{% for fuse in [0, 1] -%}
+SELECT arrayMap(x -> round(x, 3), result.1), arrayMap(x -> round(x, 3), result.2) FROM
+(
+    SELECT arrayFold(
+        (state, n) -> (arrayMap(x -> toFloat32(x / sqrt(arraySum(y -> y * y, state.1))), state.1 + w)::FixedArray(4, Float32), softmax(state.2 * arraySum(state.1))),
+        [1, 2, 3, 4]::Array(UInt32), (a, b)) AS result
+    FROM (SELECT a, b, [1, 2, 3, 4]::FixedArray(4, Float32) AS w FROM tensors ORDER BY i LIMIT 2)
+)
+SETTINGS compile_expressions = 0, fuse_tensor_functions = {{ fuse }}, log_comment = 'sum_in_loop_{{ fuse }}';
+{% endfor -%}
+SYSTEM FLUSH LOGS query_log;
+SELECT 'one function instead of the lambda function for every element', maxIf(ProfileEvents['FunctionExecute'], log_comment = 'sum_in_loop_1') + 10 < maxIf(ProfileEvents['FunctionExecute'], log_comment = 'sum_in_loop_0')
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'sum\_in\_loop\_%';
+
+SELECT 'A counter is not a state of a graph';
+{% for fuse in [1, 0] -%}
+SELECT arrayFold((state, n) -> (softmax(state.1 + state.1), toUInt32(state.2 + 1)), [1, 2, 3, 4], (a, 0::UInt32)).2 FROM tensors WHERE i = 0 SETTINGS fuse_tensor_functions = {{ fuse }};
+{% endfor %}
+DROP TABLE tensors;

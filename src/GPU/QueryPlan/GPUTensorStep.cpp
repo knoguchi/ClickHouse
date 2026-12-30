@@ -374,7 +374,7 @@ std::vector<NameAndTypePair> GPUTensorExpressions::getColumns() const
 
 std::optional<NameAndTypePair> GPUTensorExpressions::addGraph(const ActionsDAG::Node & node)
 {
-    if (!WhichDataType(node.result_type).isFloat32())
+    if (!WhichDataType(node.result_type).isFloat())
         return {};
 
     /// Either an element of the result, with an index for each dimension from the last one, or a result that is a number.
@@ -395,7 +395,8 @@ std::optional<NameAndTypePair> GPUTensorExpressions::addGraph(const ActionsDAG::
     }
 
     const auto function = tryGetTensorFunction(*tensor);
-    if (!function)
+    /// The result can be a `Float64` in the query, for example, of `arraySum`.
+    if (!function || function->shape.element_type != TypeIndex::Float32)
         return {};
     const TensorLayoutPtr layout = isTensorType(tensor->result_type) ? tryGetTensorLayout(tensor->result_type) : nullptr;
     if (indexes.size() != (layout ? layout->getRank() : 0) || (layout && layout->element_type != TypeIndex::Float32))
@@ -434,7 +435,7 @@ std::optional<NameAndTypePair> GPUTensorExpressions::addGraph(const ActionsDAG::
     const String name = fmt::format("__tensor_{}_{}", graph - graphs.begin(), index);
     if (std::ranges::find(graph->elements, index, &GPUMatmul::Element::index) == graph->elements.end())
         graph->elements.push_back({.index = index, .name = name});
-    return NameAndTypePair(name, node.result_type);
+    return NameAndTypePair(name, make_intrusive<DataTypeFloat32>());
 }
 
 std::optional<NameAndTypePair> GPUTensorExpressions::addProduct(const ActionsDAG::Node & node)
