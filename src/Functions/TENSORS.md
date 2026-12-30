@@ -91,7 +91,7 @@ same sizes. Otherwise it is computed as usual. Such functions are not computed b
 
 ## Functions of arrays
 
-The build has 124 functions in the category `Arrays`, without aliases. The lists below are a plan, derived from the operators of TE.
+The build has 124 functions in the category `Arrays`, without aliases. The operators in the tables are those that `EXPLAIN` shows. `reshape`, and `mul` with a constant, are left out where they only prepare the arguments.
 
 ### Translated to the operators that TE has
 
@@ -99,34 +99,36 @@ These need no change in TE.
 
 | Functions | Operators | State |
 | --- | --- | --- |
-| `arraySum`, `arrayAvg`, `arrayDotProduct` | `reduce_sum`, `mul` | Done |
-| `L2Norm`, `L2SquaredNorm`, `L2Distance`, `L2SquaredDistance`, `L2Normalize`, `cosineDistance` | `reduce_sum`, `mul`, `sqrt`, `reciprocal` | Done |
+| `arraySum`, `arrayDotProduct` | `reduce_sum`, `mul` | Done |
+| `arrayAvg` | `reduce_sum`, `reciprocal`, `mul` | Done |
+| `L2Norm`, `L2SquaredNorm`, `L2Distance`, `L2SquaredDistance`, `L2Normalize`, `cosineDistance` | `reduce_sum`, `mul`, `add`, `sqrt`, `reciprocal` | Done |
 | `arrayDifference` | `slice`, `add`, `mul`, `concat` | Done |
-| `arraySlice`, `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayRotateLeft`, `arrayRotateRight`, `arrayElement` | `slice`, `concat` | Done |
-| `arrayReverse`, `reverse`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations` | `gather` | Done, up to 65536 positions |
+| `arraySlice`, `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayElement` | `slice`, `concat` | Done |
+| `arrayReverse`, `reverse`, `arrayRotateLeft`, `arrayRotateRight`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations` | `gather` | Done, up to 65536 positions |
 | `arrayTranspose`, `arrayFlatten` | `transpose`, `reshape` | Done |
 | `arrayTopK`, `arrayBottomK` | `top_k_values` | Done without a lambda. With one, only in loops |
-| `arrayMaxIndex`, `arrayMinIndex` | `top_k_indices` | Done |
 | `arrayWithConstant`, `replicate`, `arrayEnumerate` | Constants | Done |
-| `length`, `arrayFlattenedLength` | Constants | Done in lambda functions |
-| `empty`, `notEmpty` | Constants | Done |
-| `arrayReduce`, `arrayReduceInRanges` | Those of the aggregate function | Done for `sum`, `avg`, `min`, `max` |
+| `length`, `arrayFlattenedLength`, `empty`, `notEmpty` | Constants | Done in lambda functions |
+| `arrayReduce`, `arrayReduceInRanges` | Those of the aggregate function, and `slice`, `concat` for the ranges | Done for `sum`, `avg`, and with the new operators for `min`, `max` |
 
 These are computed as usual: an empty result, the position 0 or one outside of the array, a position or length that is not constant, the
 padding of nested arrays without a given element, and `arrayDifference` of one element.
 
 ### Translated to the new operators
 
-These operators were added to TE for the functions of arrays, on the CPU, CUDA and Metal.
+These operators were added to TE for the functions of arrays, on the CPU, CUDA and Metal, in
+[knoguchi/tensor-engine#123](https://github.com/knoguchi/tensor-engine/pull/123). A function is in every row whose operators it needs.
 
 | Operators | Functions |
 | --- | --- |
-| `less`, `equal`, `keep` (a value where a mask is not zero, otherwise zero) | `arrayCount`, `arrayExists`, `arrayAll`, `has`, `hasAll`, `hasAny`, `countEqual`, `indexOf`, `arrayFirst`, `arrayLast`, `arrayFirstIndex`, `arrayLastIndex`, and comparisons, `and`, `or`, `not`, `if`, `multiIf` in lambda functions |
-| `max`, `min`, `abs` | `greatest`, `least`, `abs` in lambda functions, `L1Norm`, `L1Distance`, `L1Normalize` |
-| `reduce_max`, `reduce_min` | `arrayMax`, `arrayMin`, `LinfNorm`, `LinfDistance`, `LinfNormalize` |
+| `less`, `equal`, `keep` (a value where a mask is not zero, otherwise zero) | `arrayCount`, `arrayExists`, `arrayAll`, `has`, `hasAll`, `hasAny`, `countEqual`, `indexOf`, `arrayFirst`, `arrayLast`, `arrayFirstIndex`, `arrayLastIndex`, `arrayMaxIndex`, `arrayMinIndex`, `arrayFill`, `arrayReverseFill`, and comparisons, `and`, `or`, `not`, `if`, `multiIf` in lambda functions |
+| `max`, `min`, `abs` | `greatest`, `least`, `abs` in lambda functions, `L1Norm`, `L1Distance`, `L1Normalize`, `LinfNorm`, `LinfDistance`, `LinfNormalize`, `arrayMaxIndex`, `arrayMinIndex`, `arrayFill`, `arrayReverseFill` |
+| `reduce_max`, `reduce_min` | `arrayMax`, `arrayMin`, `arrayMaxIndex`, `arrayMinIndex`, `LinfNorm`, `LinfDistance`, `LinfNormalize`, `arrayExists`, `arrayAll`, `has`, `hasAll`, `hasAny`, `indexOf`, `arrayFirst`, `arrayLast`, `arrayFirstIndex`, `arrayLastIndex` |
 | `reduce_prod` | `arrayProduct` |
-| `cumulative_sum`, `cumulative_max`, `cumulative_min` | `arrayCumSum`, `arrayFill`, `arrayReverseFill` |
-| `top_k` of all elements, `to_uint32` | `arraySort`, `arrayReverseSort`, `arrayPartialSort`, `arrayPartialReverseSort` |
+| `cumulative_sum` | `arrayCumSum` |
+| `cumulative_max`, `to_uint32` (positions for `gather`) | `arrayFill`, `arrayReverseFill` |
+| `cumulative_min` | Not used yet |
+| `top_k_values` of all elements, with a lambda `top_k_indices` and `gather` | `arraySort`, `arrayReverseSort`, `arrayPartialSort`, `arrayPartialReverseSort` |
 
 `arrayFilter` is a part of a graph under `arraySum`, `arrayAvg`, `arrayMax`, `arrayMin`, `arrayProduct`, `length`, `empty` and `notEmpty`. The
 tensor keeps its size, and the reduction ignores the elements that the mask excludes.
