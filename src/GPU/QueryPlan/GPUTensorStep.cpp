@@ -209,7 +209,7 @@ private:
             .descriptor = TensorEngine::makeDescriptor(*product.result), .data = result_data, .byte_len = result_bytes, .rows = rows};
         te_error error;
         TensorEngine::checkError(
-            te_matmul_on_device(&lhs, &rhs, &output, stream.get(), &error), error, "matmul", ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
+            TensorEngine::recordMemory(te_matmul_on_device(&lhs, &rhs, &output, stream.get(), &error)), error, "matmul", ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT);
 
         addElements(product.elements, result_data, *product.result, tensors.element_type, chunk);
     }

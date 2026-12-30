@@ -185,7 +185,7 @@ public:
                 .byte_len = (end - begin) * result_layout->value_bytes,
                 .rows = end - begin};
             te_error error;
-            checkError(te_model_execute(model->model, batches.data(), batches.size(), &output, 1, &error), error);
+            checkError(TensorEngine::recordMemory(te_model_execute(model->model, batches.data(), batches.size(), &output, 1, &error)), error);
             begin = end;
         }
 
@@ -285,7 +285,11 @@ public:
             function.checkError(te_model_load(text.data(), text.size(), shared_inputs.data(), shared_inputs.size(), &model, &error), error);
         }
 
-        ~Model() { te_model_release(model); }
+        ~Model()
+        {
+            te_model_release(model);
+            TensorEngine::updateGPUWeightBytes();
+        }
 
         Model(const Model &) = delete;
         Model & operator=(const Model &) = delete;
@@ -645,7 +649,9 @@ void TensorGraphOnGPU::execute(const VectorWithMemoryTracking<const char *> & ar
     const te_batch_output output{
         .descriptor = TensorEngine::makeDescriptor(*impl->result), .data = result, .byte_len = rows * impl->result->value_bytes, .rows = rows};
     te_error error;
-    impl->function.checkError(te_model_execute_on_device(impl->model.model, batches.data(), batches.size(), &output, 1, cu_stream, &error), error);
+    const int32_t code = TensorEngine::recordMemory(
+        te_model_execute_on_device(impl->model.model, batches.data(), batches.size(), &output, 1, cu_stream, &error));
+    impl->function.checkError(code, error);
 }
 
 const TensorLayoutPtr & TensorGraphOnGPU::getResultLayout() const

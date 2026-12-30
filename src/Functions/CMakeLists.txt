@@ -59,6 +59,7 @@ set(DBMS_FUNCTIONS
     extractTimeZoneFromFunctionArguments.cpp # extractTimeZoneFromFunctionArguments (DateTimeTransforms.h, FunctionsConversion.cpp)
     EinsumModel.cpp # EinsumModel (Used by array/einsum.cpp)
     EinsumSpec.cpp # parseEinsumSpec (Used by GPUTensorStep.cpp)
+    TensorEngine.cpp # recordMemory (Used by GPUTensorStep.cpp)
     TensorGraph.cpp # createTensorGraphFunction (Used by ActionsDAG::fuseTensorFunctions)
     TensorLayout.cpp # tryGetTensorLayout (Used by GPUTensorStep.cpp)
     generateSnowflakeID.cpp

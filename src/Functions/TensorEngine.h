@@ -72,6 +72,14 @@ inline te_descriptor makeDescriptor(const TensorLayout & layout)
         .shape = layout.shape.data()};
 }
 
+/// Adds the memory that the last computation of Tensor Engine on this thread used to the `ProfileEvents` of the query, and
+/// updates the metric of the weights on the GPU. Call it with the result of every function that computes, before the check
+/// of the code. Returns the code.
+int32_t recordMemory(int32_t code);
+
+/// Only updates the metric of the weights on the GPU. Call it after a model or a constant is released.
+void updateGPUWeightBytes();
+
 /// The identity of a new constant for `te_batch::cache_key`. It is unique in the process, since the GPU keeps its copies of
 /// the constants for the whole process.
 inline std::array<uint8_t, 16> newConstantIdentity()
@@ -94,6 +102,7 @@ inline void forgetConstant(const uint8_t * identity)
     te_error error{};
     if (te_forget_constant(identity, &error) != TE_OK)
         LOG_WARNING(getLogger("TensorEngine"), "Cannot drop a constant from the GPU: {}", std::string_view(error.message));
+    updateGPUWeightBytes();
 }
 
 /// Runs the direct products with constant inputs on `cu_stream`, a stream of the primary context of the device, which
@@ -114,6 +123,7 @@ inline void releaseGPU()
 {
     shares_gpu = false;
     te_gpu_set_device(-1, nullptr);
+    updateGPUWeightBytes();
 }
 
 /// Uses the CUDA device `index` for the direct products with constant inputs. If the device cannot be used,

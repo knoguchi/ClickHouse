@@ -175,7 +175,11 @@ public:
         checkError(te_model_load(graph.data(), graph.size(), shared.data(), shared.size(), &model, &error), error);
     }
 
-    ~Model() { te_model_release(model); }
+    ~Model()
+    {
+        te_model_release(model);
+        TensorEngine::updateGPUWeightBytes();
+    }
 
     Model(const Model &) = delete;
     Model & operator=(const Model &) = delete;
@@ -506,7 +510,9 @@ public:
             for (size_t i = 0; i < outputs.size(); ++i)
                 output_batches[i] = outputs[i].append(results[i], rows, end == input_rows_count);
             checkError(
-                te_model_execute(model->get(), batches.data(), batches.size(), output_batches.data(), output_batches.size(), &error), error);
+                TensorEngine::recordMemory(te_model_execute(
+                    model->get(), batches.data(), batches.size(), output_batches.data(), output_batches.size(), &error)),
+                error);
             begin = end;
         }
 
@@ -544,9 +550,9 @@ private:
         VectorWithMemoryTracking<te_tensor *> results(outputs.size());
         VectorWithMemoryTracking<TensorPtr> owned_results(outputs.size());
         CancellationCheck check;
-        const int32_t code = te_model_run(
+        const int32_t code = TensorEngine::recordMemory(te_model_run(
             model->get(), arguments.data(), arguments.size(), results.data(), results.size(),
-            CancellationCheck::isCancelled, &check, &error);
+            CancellationCheck::isCancelled, &check, &error));
         check.rethrowIfCancelled();
         checkError(code, error);
 

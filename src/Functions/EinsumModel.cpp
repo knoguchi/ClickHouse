@@ -389,6 +389,7 @@ EinsumModel::EinsumModel(
 EinsumModel::~EinsumModel()
 {
     te_model_release(model);
+    TensorEngine::updateGPUWeightBytes();
 }
 
 void EinsumModel::execute(const VectorWithMemoryTracking<Operand> & operands, size_t rows, void * output) const
@@ -413,7 +414,7 @@ void EinsumModel::execute(const VectorWithMemoryTracking<Operand> & operands, si
         .byte_len = rows * output_bytes,
         .rows = rows};
     te_error error;
-    checkEngineError(te_model_execute(model, batches.data(), batches.size(), &result, 1, &error), error);
+    checkEngineError(TensorEngine::recordMemory(te_model_execute(model, batches.data(), batches.size(), &result, 1, &error)), error);
 }
 
 }

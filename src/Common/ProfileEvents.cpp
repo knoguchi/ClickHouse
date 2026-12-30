@@ -179,6 +179,8 @@
     M(OneLakeAccessTokenExpirations, "Number of times the cached OneLake access token was found expired and renewed transparently.", ValueType::Number) \
     M(TensorWeightCacheHits, "Number of times the weights of `tensor_run` have been found in the cache.", ValueType::Number) \
     M(TensorWeightCacheMisses, "Number of times the weights of `tensor_run` have not been found in the cache and had to be read from the table.", ValueType::Number) \
+    M(TensorEnginePeakHostBytes, "The largest host memory that one call of Tensor Engine used for intermediate results, transfers and the workspace of kernels, without arguments, results and weights. For a query it is the maximum of its calls. In `system.events`, the maxima of the queries are added up. It is not a part of the memory usage of the query.", ValueType::Bytes) \
+    M(TensorEnginePeakGPUBytes, "The largest GPU memory that one call of Tensor Engine used for intermediate results, transfers and the workspace of kernels, without the weights that stay on the GPU (see the metric `TensorEngineGPUWeightBytes`). For a query it is the maximum of its calls. In `system.events`, the maxima of the queries are added up.", ValueType::Bytes) \
     M(VectorSimilarityIndexCacheHits, "Number of times an index granule has been found in the vector index cache.", ValueType::Number) \
     M(VectorSimilarityIndexCacheMisses, "Number of times an index granule has not been found in the vector index cache and had to be read from disk.", ValueType::Number) \
     M(VectorSimilarityIndexCacheWeightLost, "Approximate number of bytes evicted from the vector index cache.", ValueType::Number) \

@@ -121,7 +121,7 @@ public:
                 .byte_len = (end - begin) * result_layout->value_bytes,
                 .rows = end - begin};
             te_error error;
-            checkError(te_matmul(&lhs_batch, &rhs_batch, &output, &error), error);
+            checkError(TensorEngine::recordMemory(te_matmul(&lhs_batch, &rhs_batch, &output, &error)), error);
             begin = end;
         }
 
