@@ -17,6 +17,7 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Functions/FunctionFactory.h>
 #include <Functions/IFunction.h>
+#include <Functions/TensorModel.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/TensorWeightCache.h>
@@ -57,74 +58,62 @@ namespace ErrorCodes
 namespace
 {
 
-constexpr auto function_name = "tensor_run";
+constexpr auto tensor_run_name = "tensor_run";
 /// The graph and the table with the weights.
 constexpr size_t num_constant_arguments = 2;
 
 using Shape = VectorWithMemoryTracking<UInt64>;
 
-void checkError(int32_t code, const te_error & error)
+void checkError(std::string_view function_name, int32_t code, const te_error & error)
 {
     TensorEngine::checkError(code, error, function_name, ErrorCodes::BAD_ARGUMENTS);
 }
 
 }
 
-/// A loaded graph. The weights must outlive it, since `te_model_load` does not copy them.
-class TensorModel
+TensorModel::TensorModel(std::string_view function_name_, std::string_view graph, const TensorWeights & weights)
+    : function_name(function_name_)
 {
-public:
-    TensorModel(std::string_view graph, const TensorWeights & weights)
+    te_error error;
+    uint64_t count = 0;
+    checkError(function_name, te_graph_shared_inputs(graph.data(), graph.size(), nullptr, 0, &count, &error), error);
+    if (count != weights.weights.size())
+        throw Exception(
+            ErrorCodes::BAD_ARGUMENTS, "The graph in function {} has {} shared inputs, but there are {} weights in the table",
+            function_name, count, weights.weights.size());
+
+    VectorWithMemoryTracking<te_model_result> declared(count);
+    if (count)
+        checkError(function_name, te_graph_shared_inputs(graph.data(), graph.size(), declared.data(), count, &count, &error), error);
+
+    VectorWithMemoryTracking<te_shared> shared;
+    shared.reserve(count);
+    for (size_t i = 0; i < count; ++i)
     {
-        te_error error;
-        uint64_t count = 0;
-        checkError(te_graph_shared_inputs(graph.data(), graph.size(), nullptr, 0, &count, &error), error);
-        if (count != weights.weights.size())
+        const auto & weight = weights.weights[i];
+        const auto & type = declared[i];
+        if (TensorEngine::getDType(weight.element_type) != type.dtype)
             throw Exception(
-                ErrorCodes::BAD_ARGUMENTS, "The graph in function {} has {} shared inputs, but there are {} weights in the table",
-                function_name, count, weights.weights.size());
-
-        VectorWithMemoryTracking<te_model_result> declared(count);
-        if (count)
-            checkError(te_graph_shared_inputs(graph.data(), graph.size(), declared.data(), count, &count, &error), error);
-
-        VectorWithMemoryTracking<te_shared> shared;
-        shared.reserve(count);
-        for (size_t i = 0; i < count; ++i)
-        {
-            const auto & weight = weights.weights[i];
-            const auto & type = declared[i];
-            if (TensorEngine::getDType(weight.element_type) != type.dtype)
-                throw Exception(
-                    ErrorCodes::BAD_ARGUMENTS, "The weight {} in function {} has elements of another type than the shared input of the graph",
-                    i, function_name);
-            if (weight.byte_len != type.byte_len)
-                throw Exception(
-                    ErrorCodes::SIZES_OF_ARRAYS_DONT_MATCH,
-                    "The weight {} in function {} has {} bytes, but the shape [{}] of the shared input of the graph needs {}",
-                    i, function_name, weight.byte_len, fmt::join(type.shape, type.shape + type.rank, ","), type.byte_len);
-            shared.push_back({
-                .descriptor = {.dtype = type.dtype, .rank = type.rank, .shape = type.shape},
-                .data = weight.data,
-                .byte_len = weight.byte_len});
-        }
-        checkError(te_model_load(graph.data(), graph.size(), shared.data(), shared.size(), &model, &error), error);
+                ErrorCodes::BAD_ARGUMENTS, "The weight {} in function {} has elements of another type than the shared input of the graph",
+                i, function_name);
+        if (weight.byte_len != type.byte_len)
+            throw Exception(
+                ErrorCodes::SIZES_OF_ARRAYS_DONT_MATCH,
+                "The weight {} in function {} has {} bytes, but the shape [{}] of the shared input of the graph needs {}",
+                i, function_name, weight.byte_len, fmt::join(type.shape, type.shape + type.rank, ","), type.byte_len);
+        shared.push_back({
+            .descriptor = {.dtype = type.dtype, .rank = type.rank, .shape = type.shape},
+            .data = weight.data,
+            .byte_len = weight.byte_len});
     }
+    checkError(function_name, te_model_load(graph.data(), graph.size(), shared.data(), shared.size(), &model, &error), error);
+}
 
-    ~TensorModel()
-    {
-        te_model_release(model);
-        TensorEngine::updateGPUWeightBytes();
-    }
-
-    TensorModel(const TensorModel &) = delete;
-    TensorModel & operator=(const TensorModel &) = delete;
-
-    const te_model * get() const { return model; }
-
-private:
-    te_model * model = nullptr;
-};
+TensorModel::~TensorModel()
+{
+    te_model_release(model);
+    TensorEngine::updateGPUWeightBytes();
+}
 
 namespace
 {
@@ -211,7 +200,7 @@ ModelPtr getModel(std::string_view graph, TensorWeightsPtr weights)
     /// On the CPU, a model has rearranged copies of the weights, which the size of the cache of the weights does not include.
     /// They are released with the query.
     if (!TensorEngine::uses_gpu)
-        result->model = std::make_shared<const TensorModel>(graph, *result->weights);
+        result->model = std::make_shared<const TensorModel>(tensor_run_name, graph, *result->weights);
     else
     {
         /// The memory belongs to the server, like the weights.
@@ -222,7 +211,7 @@ ModelPtr getModel(std::string_view graph, TensorWeightsPtr weights)
         const std::lock_guard lock(last.mutex);
         if (!last.model || last.graph != graph)
         {
-            auto model = makeServerOwned<const TensorModel>(graph, *result->weights);
+            auto model = makeServerOwned<const TensorModel>(tensor_run_name, graph, *result->weights);
             last.graph = graph;
             previous = std::exchange(last.model, std::move(model));
         }
@@ -241,7 +230,8 @@ using TensorPtr = std::unique_ptr<te_tensor, TensorDeleter>;
 class CancellationCheck
 {
 public:
-    CancellationCheck()
+    explicit CancellationCheck(std::string_view function_name_)
+        : function_name(function_name_)
     {
         if (auto query_context = CurrentThread::tryGetQueryContext())
             query_status = query_context->getProcessListElementSafe();
@@ -255,7 +245,7 @@ public:
         {
             /// Returns false if `timeout_overflow_mode` is `break`. A part of the result would be a wrong one.
             if (self.query_status && !self.query_status->checkTimeLimit())
-                throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Timeout exceeded in function {}", function_name);
+                throw Exception(ErrorCodes::TIMEOUT_EXCEEDED, "Timeout exceeded in function {}", self.function_name);
             return 0;
         }
         catch (...)
@@ -272,6 +262,7 @@ public:
     }
 
 private:
+    const std::string_view function_name;
     QueryStatusPtr query_status;
     std::exception_ptr exception;
 };
@@ -280,8 +271,9 @@ private:
 class Input
 {
 public:
-    Input(const ColumnWithTypeAndName & argument, size_t number_)
-        : number(number_)
+    Input(std::string_view function_name_, const ColumnWithTypeAndName & argument, size_t number_)
+        : function_name(function_name_)
+        , number(number_)
     {
         const IColumn * column = argument.column.get();
         if (const auto * column_const = typeid_cast<const ColumnConst *>(column))
@@ -399,6 +391,7 @@ private:
         }
     }
 
+    const std::string_view function_name;
     const size_t number;
     bool is_constant = false;
     bool has_arrays = false;
@@ -413,8 +406,9 @@ private:
 /// A column of tensors that is being written.
 struct Output
 {
-    explicit Output(const DataTypePtr & data_type)
-        : type(TensorType::of(data_type))
+    Output(std::string_view function_name_, const DataTypePtr & data_type)
+        : function_name(function_name_)
+        , type(TensorType::of(data_type))
         , offsets(type.shape.size())
     {
         dispatchByElementType(type.element_type, [&]<typename T>(T) { elements = ColumnVector<T>::create(); });
@@ -481,18 +475,124 @@ struct Output
         return column;
     }
 
+    const std::string_view function_name;
     const TensorType type;
     MutableColumnPtr elements;
     /// Null for the dimensions with a `FixedArray`.
     VectorWithMemoryTracking<ColumnArray::ColumnOffsets::MutablePtr> offsets;
 };
 
+Columns finish(VectorWithMemoryTracking<Output> & outputs)
+{
+    Columns columns;
+    for (auto & output : outputs)
+        columns.push_back(output.finish());
+    return columns;
+}
+
+/// The sizes of the results are known only after the loop. The values that go from step to step stay in Tensor Engine.
+void executeLoop(
+    const TensorModel & model, VectorWithMemoryTracking<Input> & inputs, VectorWithMemoryTracking<Output> & outputs, size_t row, bool is_last)
+{
+    te_error error;
+    VectorWithMemoryTracking<TensorPtr> tensors;
+    VectorWithMemoryTracking<const te_tensor *> arguments;
+    tensors.reserve(inputs.size());
+    for (auto & input : inputs)
+    {
+        /// Checks the shape.
+        input.findRangeEnd(row, row + 1);
+        const te_batch batch = input.makeBatch(row, row + 1);
+        te_tensor * tensor = nullptr;
+        checkError(model.getFunctionName(), te_tensor_create(&batch, &tensor, &error), error);
+        tensors.emplace_back(tensor);
+        arguments.push_back(tensor);
+    }
+
+    VectorWithMemoryTracking<te_tensor *> results(outputs.size());
+    VectorWithMemoryTracking<TensorPtr> owned_results(outputs.size());
+    CancellationCheck check(model.getFunctionName());
+    const int32_t code = TensorEngine::recordMemory(te_model_run(
+        model.get(), arguments.data(), arguments.size(), results.data(), results.size(),
+        CancellationCheck::isCancelled, &check, &error));
+    check.rethrowIfCancelled();
+    checkError(model.getFunctionName(), code, error);
+
+    for (size_t i = 0; i < results.size(); ++i)
+        owned_results[i].reset(results[i]);
+    for (size_t i = 0; i < outputs.size(); ++i)
+    {
+        const te_model_result type = te_tensor_type(results[i]);
+        const te_batch_output batch = outputs[i].append(type, 1, is_last);
+        checkError(model.getFunctionName(), te_tensor_read(results[i], batch.data, batch.byte_len, &error), error);
+    }
+}
+
+}
+
+Columns runTensorModel(
+    const TensorModel & model, const ColumnsWithTypeAndName & arguments, size_t first_argument, const DataTypes & output_types, size_t num_rows)
+{
+    VectorWithMemoryTracking<Input> inputs;
+    for (size_t i = 0; i < arguments.size(); ++i)
+        inputs.emplace_back(model.getFunctionName(), arguments[i], first_argument + i);
+
+    VectorWithMemoryTracking<Output> outputs;
+    for (const auto & type : output_types)
+        outputs.emplace_back(model.getFunctionName(), type);
+
+    VectorWithMemoryTracking<te_batch> batches(inputs.size());
+    VectorWithMemoryTracking<te_descriptor> descriptors(inputs.size());
+    VectorWithMemoryTracking<te_model_result> results(outputs.size());
+    VectorWithMemoryTracking<te_batch_output> output_batches(outputs.size());
+
+    if (te_model_has_loop(model.get()))
+    {
+        for (size_t row = 0; row < num_rows; ++row)
+            executeLoop(model, inputs, outputs, row, row + 1 == num_rows);
+        return finish(outputs);
+    }
+
+    /// The rows with the same shapes are computed at once.
+    for (size_t begin = 0; begin < num_rows;)
+    {
+        size_t end = num_rows;
+        for (auto & input : inputs)
+            end = input.findRangeEnd(begin, end);
+        const size_t rows = end - begin;
+
+        for (size_t i = 0; i < inputs.size(); ++i)
+        {
+            batches[i] = inputs[i].makeBatch(begin, end);
+            descriptors[i] = batches[i].descriptor;
+        }
+
+        te_error error;
+        checkError(
+            model.getFunctionName(),
+            te_model_resolve(model.get(), descriptors.data(), descriptors.size(), rows, results.data(), results.size(), &error), error);
+        for (size_t i = 0; i < outputs.size(); ++i)
+            output_batches[i] = outputs[i].append(results[i], rows, end == num_rows);
+        checkError(
+            model.getFunctionName(),
+            TensorEngine::recordMemory(te_model_execute(
+                model.get(), batches.data(), batches.size(), output_batches.data(), output_batches.size(), &error)),
+            error);
+        begin = end;
+    }
+
+    return finish(outputs);
+}
+
+namespace
+{
+
 class ExecutableFunctionTensorRun final : public IExecutableFunction
 {
 public:
     explicit ExecutableFunctionTensorRun(ModelPtr model_) : model(std::move(model_)) {}
 
-    String getName() const override { return function_name; }
+    String getName() const override { return tensor_run_name; }
     bool useDefaultImplementationForNulls() const override { return false; }
     /// The default implementation computes a row even for the header of a block, that is, while the query is being planned.
     bool useDefaultImplementationForConstants() const override { return false; }
@@ -507,102 +607,12 @@ public:
         if (input_rows_count > 1 && std::ranges::all_of(arguments, [](const auto & argument) { return isColumnConst(*argument.column); }))
             return ColumnConst::create(executeImpl(arguments, result_type, 1), input_rows_count)->convertToFullColumnIfConst();
 
-        VectorWithMemoryTracking<Input> inputs;
-        for (size_t i = num_constant_arguments; i < arguments.size(); ++i)
-            inputs.emplace_back(arguments[i], i + 1);
-
-        VectorWithMemoryTracking<Output> outputs;
-        for (const auto & type : assert_cast<const DataTypeTuple &>(*result_type).getElements())
-            outputs.emplace_back(type);
-
-        VectorWithMemoryTracking<te_batch> batches(inputs.size());
-        VectorWithMemoryTracking<te_descriptor> descriptors(inputs.size());
-        VectorWithMemoryTracking<te_model_result> results(outputs.size());
-        VectorWithMemoryTracking<te_batch_output> output_batches(outputs.size());
-
-        if (te_model_has_loop(model->get()))
-        {
-            for (size_t row = 0; row < input_rows_count; ++row)
-                executeLoop(inputs, outputs, row, row + 1 == input_rows_count);
-            return finish(outputs);
-        }
-
-        /// The rows with the same shapes are computed at once.
-        for (size_t begin = 0; begin < input_rows_count;)
-        {
-            size_t end = input_rows_count;
-            for (auto & input : inputs)
-                end = input.findRangeEnd(begin, end);
-            const size_t rows = end - begin;
-
-            for (size_t i = 0; i < inputs.size(); ++i)
-            {
-                batches[i] = inputs[i].makeBatch(begin, end);
-                descriptors[i] = batches[i].descriptor;
-            }
-
-            te_error error;
-            checkError(
-                te_model_resolve(model->get(), descriptors.data(), descriptors.size(), rows, results.data(), results.size(), &error), error);
-            for (size_t i = 0; i < outputs.size(); ++i)
-                output_batches[i] = outputs[i].append(results[i], rows, end == input_rows_count);
-            checkError(
-                TensorEngine::recordMemory(te_model_execute(
-                    model->get(), batches.data(), batches.size(), output_batches.data(), output_batches.size(), &error)),
-                error);
-            begin = end;
-        }
-
-        return finish(outputs);
+        return ColumnTuple::create(runTensorModel(
+            *model, ColumnsWithTypeAndName(arguments.begin() + num_constant_arguments, arguments.end()), num_constant_arguments + 1,
+            assert_cast<const DataTypeTuple &>(*result_type).getElements(), input_rows_count));
     }
 
 private:
-    static ColumnPtr finish(VectorWithMemoryTracking<Output> & outputs)
-    {
-        Columns columns;
-        for (auto & output : outputs)
-            columns.push_back(output.finish());
-        return ColumnTuple::create(std::move(columns));
-    }
-
-    /// The sizes of the results are known only after the loop. The values that go from step to step stay in Tensor Engine.
-    void executeLoop(
-        VectorWithMemoryTracking<Input> & inputs, VectorWithMemoryTracking<Output> & outputs, size_t row, bool is_last) const
-    {
-        te_error error;
-        VectorWithMemoryTracking<TensorPtr> tensors;
-        VectorWithMemoryTracking<const te_tensor *> arguments;
-        tensors.reserve(inputs.size());
-        for (auto & input : inputs)
-        {
-            /// Checks the shape.
-            input.findRangeEnd(row, row + 1);
-            const te_batch batch = input.makeBatch(row, row + 1);
-            te_tensor * tensor = nullptr;
-            checkError(te_tensor_create(&batch, &tensor, &error), error);
-            tensors.emplace_back(tensor);
-            arguments.push_back(tensor);
-        }
-
-        VectorWithMemoryTracking<te_tensor *> results(outputs.size());
-        VectorWithMemoryTracking<TensorPtr> owned_results(outputs.size());
-        CancellationCheck check;
-        const int32_t code = TensorEngine::recordMemory(te_model_run(
-            model->get(), arguments.data(), arguments.size(), results.data(), results.size(),
-            CancellationCheck::isCancelled, &check, &error));
-        check.rethrowIfCancelled();
-        checkError(code, error);
-
-        for (size_t i = 0; i < results.size(); ++i)
-            owned_results[i].reset(results[i]);
-        for (size_t i = 0; i < outputs.size(); ++i)
-        {
-            const te_model_result type = te_tensor_type(results[i]);
-            const te_batch_output batch = outputs[i].append(type, 1, is_last);
-            checkError(te_tensor_read(results[i], batch.data, batch.byte_len, &error), error);
-        }
-    }
-
     const ModelPtr model;
 };
 
@@ -614,7 +624,7 @@ public:
     {
     }
 
-    String getName() const override { return function_name; }
+    String getName() const override { return tensor_run_name; }
     const DataTypes & getArgumentTypes() const override { return argument_types; }
     const DataTypePtr & getResultType() const override { return result_type; }
 
@@ -640,7 +650,7 @@ private:
 class TensorRunOverloadResolver final : public IFunctionOverloadResolver, WithContext
 {
 public:
-    static constexpr auto name = function_name;
+    static constexpr auto name = tensor_run_name;
 
     static FunctionOverloadResolverPtr create(ContextPtr context_)
     {
@@ -715,7 +725,7 @@ public:
         VectorWithMemoryTracking<te_model_result> results(te_model_output_count(model->get()));
         te_error error;
         checkError(
-            te_model_output_shapes(model->get(), descriptors.data(), descriptors.size(), results.data(), results.size(), &error), error);
+            name, te_model_output_shapes(model->get(), descriptors.data(), descriptors.size(), results.data(), results.size(), &error), error);
 
         DataTypes output_types;
         for (const auto & result : results)

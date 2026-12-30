@@ -1,0 +1,30 @@
+Known values
+([8,16],[[1,2],[2,4],[4,8]])	Tuple(FixedArray(2, Float32), Array(FixedArray(2, Float32)))
+The same results as without the loop, except for rounding
+generation	7	387	0
+tokens only	7	76	0
+until a token	7	13	0
+until one token, different numbers of steps	7	77	0
+array of tensors	7	388	0
+two arrays	7	108	0
+position from 1	7	76	0
+names of the elements	7	136	0
+layers	7	52	0
+uses the elements	7	52	0
+appends different numbers of elements	7	220	0
+What is computed as a loop
+fold	1	appends different numbers of elements
+fold	1	uses the elements
+loop	1	array of tensors
+loop	1	generation
+loop	1	layers
+loop	1	names of the elements
+loop	1	position from 1
+loop	1	tokens only
+loop	1	two arrays
+loop	1	until a token
+loop	1	until one token, different numbers of steps
+Errors
+softmax of arrays
+[0.5,0.5]	Array(Float32)	[]	[0.269,0.731]
+[[0.5,0.5],[1]]	[[0.25,0.25,0.25,0.25]]	Array(FixedArray(4, Float32))

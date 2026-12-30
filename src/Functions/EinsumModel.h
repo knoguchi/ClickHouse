@@ -30,9 +30,11 @@ struct EinsumGraph
     String bindings;
     /// The value with the result. It has the shape `[1]` if the result is a number.
     String output;
+    /// Not if the format of graphs cannot express the shapes with the unknown sizes. The other fields are then not valid.
+    bool is_supported = true;
 };
 
-/// Whether Tensor Engine supports the number of dimensions. All `sizes` must be positive.
+/// Whether Tensor Engine supports the number of dimensions. All `sizes` must be positive or unknown.
 bool isEinsumSupported(const EinsumSpec & spec, const EinsumSpec::Indices & sizes);
 
 /** `sizes` are the sizes of the indices, and `input_names` are the values with the tensors.

@@ -61,7 +61,9 @@ set(DBMS_FUNCTIONS
     EinsumSpec.cpp # parseEinsumSpec (Used by GPUTensorStep.cpp)
     TensorEngine.cpp # recordMemory (Used by GPUTensorStep.cpp)
     TensorGraph.cpp # createTensorGraphFunction (Used by ActionsDAG::fuseTensorFunctions)
+    TensorLoop.cpp # createTensorLoopFunction (Used by ActionsDAG::fuseTensorFunctions)
     TensorLayout.cpp # tryGetTensorLayout (Used by GPUTensorStep.cpp)
+    tensor_run.cpp # runTensorModel (Used by TensorLoop.cpp)
     generateSnowflakeID.cpp
     FunctionGenerateRandomStructure.cpp # FunctionGenerateRandomStructure::generateRandomDataType (Used by StorageGenerateRandom.cpp)
     extractKeyValuePairs.cpp # KeyValuePairExtractor (Used by HivePartitioningUtils.cpp)

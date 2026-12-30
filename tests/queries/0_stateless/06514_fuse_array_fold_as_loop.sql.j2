@@ -1,0 +1,88 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+-- `arrayFold` with a tuple as the accumulator is a loop of Tensor Engine: arrays grow, and tokens select rows of tensors.
+
+SET allow_experimental_fixed_array_type = 1;
+
+DROP TABLE IF EXISTS prompts;
+CREATE TABLE prompts (id UInt32, tok UInt32, keys Array(FixedArray(4, Float32)), out Array(UInt32), h FixedArray(4, Float32)) ENGINE = Memory;
+INSERT INTO prompts SELECT
+    number, number % 6,
+    arrayMap(t -> arrayMap(x -> sin(number + t * 4 + x), range(4)), range(number % 3)),
+    range(number % 3),
+    arrayMap(x -> cos(number + x), range(4))
+FROM numbers(7);
+
+{% set constants = "WITH arrayMap(t -> arrayMap(x -> sin(t * t + x * 3), range(4)), range(6))::FixedArray(6, 4, Float32) AS emb,
+    arrayMap(t -> arrayMap(x -> cos(t * 2 + x), range(4)), range(32))::FixedArray(32, 4, Float32) AS pos,
+    arrayMap(t -> arrayMap(x -> cos(t * 5 + x * t), range(4)), range(6))::FixedArray(6, 4, Float32) AS w" -%}
+
+{# One head of attention with a cache of keys. The next token is the most probable one. #}
+{% macro generate(arrays, args, stop="") -%}
+arrayFold((s, {{ args }}) -> {{ stop }}(
+    (indexOf(einsum('vi,i->v', w, einsum('t,ti->i', softmax(einsum('i,ti->t', emb[s.1 + 1] + pos[length(s.2) + 1], arrayPushBack(s.2, emb[s.1 + 1] + pos[length(s.2) + 1])::Array(FixedArray(4, Float32)))),
+        arrayPushBack(s.2, emb[s.1 + 1] + pos[length(s.2) + 1])::Array(FixedArray(4, Float32))) + emb[s.1 + 1]) AS logits, arrayMax(logits)) - 1)::UInt32,
+    arrayPushBack(s.2, emb[s.1 + 1] + pos[length(s.2) + 1])::Array(FixedArray(4, Float32)),
+    arrayPushBack(s.3, s.1)::Array(UInt32))
+{%- if stop %}){% endif %}, {{ arrays }}, (tok, keys, out))
+{%- endmacro -%}
+{% set queries = [
+    ("generation", generate("range(10)", "i"), "loop"),
+    ("tokens only", generate("range(10)", "i") ~ ".3", "loop"),
+    ("until a token", generate("range(10)", "i", "if(has([2, 5]::Array(UInt32), s.1), s, ") ~ ".3", "loop"),
+    ("until one token, different numbers of steps", generate("range(id)", "i", "if(s.1 = 3, s, "), "loop"),
+    ("array of tensors", "arrayFold((s, i) -> (arrayConcat(s.1, einsum('ij->ji', einsum('i,j->ij', s.2, s.2)))::Array(FixedArray(4, Float32)), softmax(s.2 + pos[length(s.1) + 1])), [1, 2, 3], (keys, h))", "loop"),
+    ("two arrays", "arrayFold((s, a, b) -> (arrayConcat(s.1, [s.2])::Array(FixedArray(4, Float32)), softmax(s.2 * 2)), [1, 2], ['x', 'y'], (keys, h))", "loop"),
+    ("position from 1", "arrayFold((s, i) -> (indexOf(einsum('vi,i->v', w, emb[s.1]) AS l, arrayMax(l))::UInt32, arrayPushBack(s.2, s.1)::Array(UInt32), s.3), range(5), ((tok % 6 + 1)::UInt32, out, h))", "loop"),
+    ("names of the elements", "arrayFold((s, i) -> (softmax(s.v + s.v), arrayPushBack(s.vs, s.v))::Tuple(v FixedArray(4, Float32), vs Array(FixedArray(4, Float32))), range(3), (h, keys)::Tuple(v FixedArray(4, Float32), vs Array(FixedArray(4, Float32))))", "loop"),
+    ("layers", "arrayFold((s, i) -> (arrayFold((g, l) -> softmax(einsum('i,ij->j', g, l)), [[emb[1], emb[2], emb[3], emb[4]]]::FixedArray(1, 4, 4, Float32), s.1), s.2), range(3), (h, keys))", "loop"),
+    ("uses the elements", "arrayFold((s, i) -> (softmax(s.1 * i), s.2), range(3), (h, keys))", "fold"),
+    ("appends different numbers of elements", "arrayFold((s, i) -> (s.1, arrayConcat(s.2, s.2)::Array(FixedArray(4, Float32))), range(3), (h, keys))", "fold"),
+] -%}
+SELECT 'Known values';
+SELECT arrayFold((s, i) -> (s.1 + s.1, arrayPushBack(s.2, s.1)::Array(FixedArray(2, Float32))), range(3), (materialize([1, 2]::FixedArray(2, Float32)), []::Array(FixedArray(2, Float32)))) AS res, toTypeName(res);
+
+SELECT 'The same results as without the loop, except for rounding';
+{% for name, query, kind in queries -%}
+SELECT '{{ name }}', count(), sum(length(numbers[1])), countIf(length(numbers) != 2 OR length(numbers[1]) != length(numbers[2]) OR arrayExists((x, y) -> NOT abs(x - y) < 1e-4, numbers[1], numbers[2]))
+FROM
+(
+    SELECT id, groupArray(arrayMap(x -> toFloat64(x), extractAll(result, '-?[0-9]+(?:\\.[0-9]+)?(?:e-?[0-9]+)?'))) AS numbers
+    FROM
+    (
+{% for fuse in [1, 0] %}        SELECT * FROM ({{ constants }} SELECT id, toString({{ query }}) AS result FROM prompts SETTINGS fuse_tensor_functions = {{ fuse }}){{ " UNION ALL" if not loop.last }}
+{% endfor %}    )
+    GROUP BY id
+);
+{% endfor -%}
+
+SELECT 'What is computed as a loop';
+{% for name, query, kind in queries -%}
+{% for fuse in [0, 1] -%}
+{{ constants }} SELECT ignore({{ query }}) FROM prompts FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = {{ fuse }}, log_comment = 'array_fold_loop_{{ fuse }}_{{ name }}';
+{% endfor -%}
+{% endfor -%}
+SYSTEM FLUSH LOGS query_log;
+-- A loop is one function. Otherwise, the lambda function is computed for every element.
+SELECT expected, if(functions[2] < 2 + functions[1] / 2, 'loop', 'fold') = expected, name
+FROM
+(
+    SELECT substring(log_comment, 19) AS name, arrayMap(x -> x.2, arraySort(groupArray((log_comment, ProfileEvents['FunctionExecute'])))) AS functions,
+        if(name IN ({% for name, query, kind in queries if kind == "loop" %}'{{ name }}'{{ ", " if not loop.last }}{% endfor %}), 'loop', 'fold') AS expected
+    FROM system.query_log
+    WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'array\\_fold\\_loop\\_%'
+    GROUP BY name
+)
+ORDER BY ALL;
+
+SELECT 'Errors';
+SELECT arrayFold((s, a, b) -> (softmax(s.1), arrayPushBack(s.2, s.1)::Array(FixedArray(4, Float32))), [1, 2], [1], (h, keys)) FROM prompts; -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+SELECT arrayFold((s, i) -> (softmax([[1, 2, 3, 4]]::FixedArray(1, 4, Float32)[s.2 + 1]), s.2), [1, 2], (h, tok)) FROM prompts WHERE tok = 5; -- { serverError ARGUMENT_OUT_OF_BOUND }
+SELECT arrayFold((s, i) -> (softmax(s.1), s.2), range(5000000), (h, tok)).1 FROM prompts WHERE id = 0 SETTINGS max_execution_time = 0.5; -- { serverError TIMEOUT_EXCEEDED }
+
+SELECT 'softmax of arrays';
+SELECT softmax([0, 0]::Array(Float32)) AS x, toTypeName(x), softmax([]::Array(Float64)), arrayMap(p -> round(p, 3), softmax([1000, 1001]::Array(Float32)));
+SELECT softmax([[0, 0], [0]]::Array(Array(Float32))), softmax([[0, 0, 0, 0]]::Array(FixedArray(4, Float32))) AS y, toTypeName(y);
+
+DROP TABLE prompts;

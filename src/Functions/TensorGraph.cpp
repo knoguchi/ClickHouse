@@ -2,10 +2,12 @@
 
 #if USE_TENSOR_ENGINE
 
+#include <Columns/ColumnArray.h>
 #include <Columns/ColumnFixedArray.h>
 #include <Columns/ColumnConst.h>
 #include <Columns/ColumnString.h>
 #include <Columns/ColumnVector.h>
+#include <DataTypes/DataTypeArray.h>
 #include <DataTypes/DataTypeFixedArray.h>
 #include <DataTypes/DataTypeLowCardinality.h>
 #include <DataTypes/DataTypesNumber.h>
@@ -19,11 +21,13 @@
 #include <Interpreters/castColumn.h>
 #include <Common/assert_cast.h>
 
+#include <boost/algorithm/string/replace.hpp>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <mutex>
 #include <optional>
 
@@ -225,20 +229,6 @@ public:
         }
     };
 
-    /// A shared input that belongs to an operation: a constant tensor, or the positions of a diagonal for `einsum`.
-    struct OperationInput
-    {
-        std::optional<TensorConstant> constant;
-        VectorWithMemoryTracking<UInt32> diagonal;
-
-        bool operator==(const OperationInput & other) const
-        {
-            if (constant.has_value() != other.constant.has_value() || diagonal != other.diagonal)
-                return false;
-            return !constant || (constant->column == other.constant->column && constant->index == other.constant->index);
-        }
-    };
-
     struct Model
     {
         te_model * model = nullptr;
@@ -246,7 +236,7 @@ public:
         /// For each argument, `Argument::shared`. The model refers to the data.
         Columns shared;
         /// They follow the shared arguments.
-        VectorWithMemoryTracking<OperationInput> operation_inputs;
+        VectorWithMemoryTracking<TensorOperationInput> operation_inputs;
 
         Model(const FunctionTensorGraph & function, TypeIndex element_type, const VectorWithMemoryTracking<Argument> & arguments)
         {
@@ -261,8 +251,8 @@ public:
                         .byte_len = argument.tensor->layout->value_bytes});
             }
             text = function.formatGraph(element_type, arguments, operation_inputs);
-            VectorWithMemoryTracking<UInt64> diagonal_sizes;
-            diagonal_sizes.reserve(operation_inputs.size());
+            VectorWithMemoryTracking<UInt64> index_sizes;
+            index_sizes.reserve(operation_inputs.size());
             for (const auto & input : operation_inputs)
             {
                 if (input.constant)
@@ -275,11 +265,11 @@ public:
                         .byte_len = layout.value_bytes});
                     continue;
                 }
-                diagonal_sizes.push_back(input.diagonal.size());
+                index_sizes.push_back(input.indices.size());
                 shared_inputs.push_back({
-                    .descriptor = {.dtype = TE_UINT32, .rank = 1, .shape = &diagonal_sizes.back()},
-                    .data = input.diagonal.data(),
-                    .byte_len = input.diagonal.size() * sizeof(UInt32)});
+                    .descriptor = {.dtype = TE_UINT32, .rank = 1, .shape = &index_sizes.back()},
+                    .data = input.indices.data(),
+                    .byte_len = input.indices.size() * sizeof(UInt32)});
             }
             te_error error;
             function.checkError(te_model_load(text.data(), text.size(), shared_inputs.data(), shared_inputs.size(), &model, &error), error);
@@ -313,61 +303,25 @@ private:
         return model;
     }
 
-    /// All elements have the same type, because there are no operations that change it. `operation_inputs` are declared after the arguments.
+    /// `operation_inputs` are declared after the arguments.
     String formatGraph(
         TypeIndex element_type,
         const VectorWithMemoryTracking<Argument> & arguments,
-        VectorWithMemoryTracking<OperationInput> & operation_inputs) const
+        VectorWithMemoryTracking<TensorOperationInput> & operation_inputs) const
     {
         const std::string_view type_name = element_type == TypeIndex::Float32 ? "Float32" : "Float64";
-        String declarations;
-        VectorWithMemoryTracking<String> values;
+        TensorGraphText text;
         for (size_t i = 0; i < num_arguments; ++i)
         {
-            values.push_back(fmt::format("v{}", i));
+            text.values.push_back(fmt::format("v{}", i));
             if (arguments[i].shared)
-                declarations += fmt::format("(shared {} {} ({}))", values[i], type_name, fmt::join(arguments[i].tensor->layout->shape, " "));
+                text.declarations += fmt::format("(shared v{} {} ({}))", i, type_name, fmt::join(arguments[i].tensor->layout->shape, " "));
             else
-                declarations += fmt::format("(per_row {} {})", values[i], type_name);
+                text.declarations += fmt::format("(per_row v{} {})", i, type_name);
         }
-
-        String bindings;
-        for (const auto & operation : operations)
-        {
-            VectorWithMemoryTracking<String> operands;
-            for (size_t operand : operation.operands)
-                operands.push_back(values[operand]);
-
-            String value = fmt::format("v{}", values.size());
-            if (operation.einsum)
-            {
-                auto graph = makeEinsumGraph(operation.einsum->spec, operation.einsum->sizes, operands, value + "_");
-                bindings += graph.bindings;
-                value = std::move(graph.output);
-                for (auto & diagonal : graph.diagonals)
-                {
-                    declarations += fmt::format("(shared {} UInt32 ({}))", diagonal.name, diagonal.positions.size());
-                    operation_inputs.push_back({.constant = std::nullopt, .diagonal = std::move(diagonal.positions)});
-                }
-            }
-            else if (operation.constant)
-            {
-                declarations += fmt::format("(shared {} {} ({}))", value, type_name, fmt::join(operation.constant->layout->shape, " "));
-                operation_inputs.push_back({.constant = operation.constant, .diagonal = {}});
-            }
-            else if (operation.name == "scalar")
-                bindings += fmt::format("({} (scalar {} {}))", value, type_name, operation.number);
-            else if (operation.name == "sub")
-                bindings += fmt::format("({} (add {} (mul {} -1)))", value, operands.at(0), operands.at(1));
-            else if (operation.name == "neg")
-                bindings += fmt::format("({} (mul {} -1))", value, operands.at(0));
-            else if (operation.name == "div")
-                bindings += fmt::format("({} (mul {} (reciprocal {})))", value, operands.at(0), operands.at(1));
-            else
-                bindings += fmt::format("({} ({} {}))", value, operation.name, fmt::join(operands, " "));
-            values.push_back(std::move(value));
-        }
-        return fmt::format("(graph {} (let* ({}) (output {})))", declarations, bindings, values.back());
+        formatTensorOperations(operations, element_type, text);
+        operation_inputs = std::move(text.inputs);
+        return fmt::format("(graph {} (let* ({}) (output {})))", text.declarations, text.bindings, text.values.back());
     }
 
 public:
@@ -402,6 +356,60 @@ FunctionPtr createTensorFunction(String name, std::string_view operation, size_t
 
 }
 
+void formatTensorOperations(const TensorOperations & operations, TypeIndex element_type, TensorGraphText & text)
+{
+    const std::string_view type_name = element_type == TypeIndex::Float32 ? "Float32" : "Float64";
+    for (const auto & operation : operations)
+    {
+        VectorWithMemoryTracking<String> operands;
+        for (size_t operand : operation.operands)
+            operands.push_back(text.values[operand]);
+
+        String value = fmt::format("v{}", text.values.size());
+        if (operation.einsum)
+        {
+            auto graph = makeEinsumGraph(operation.einsum->spec, operation.einsum->sizes, operands, value + "_");
+            text.bindings += graph.bindings;
+            value = std::move(graph.output);
+            for (auto & diagonal : graph.diagonals)
+            {
+                text.declarations += fmt::format("(shared {} UInt32 ({}))", diagonal.name, diagonal.positions.size());
+                text.inputs.push_back({.constant = std::nullopt, .indices = std::move(diagonal.positions)});
+            }
+        }
+        else if (operation.constant)
+        {
+            text.declarations += fmt::format("(shared {} {} ({}))", value, type_name, fmt::join(operation.constant->layout->shape, " "));
+            text.inputs.push_back({.constant = operation.constant, .indices = {}});
+        }
+        else if (!operation.indices.empty())
+        {
+            text.declarations += fmt::format("(shared {} UInt32 ({}))", value, operation.indices.size());
+            text.inputs.push_back({.constant = std::nullopt, .indices = operation.indices});
+        }
+        else if (operation.state)
+            value = fmt::format("s{}", *operation.state);
+        else if (!operation.expression.empty())
+        {
+            String expression = operation.expression;
+            for (size_t i = 0; i < operands.size(); ++i)
+                boost::replace_all(expression, fmt::format("${}", i), operands[i]);
+            text.bindings += fmt::format("({} {})", value, expression);
+        }
+        else if (operation.name == "scalar")
+            text.bindings += fmt::format("({} (scalar {} {}))", value, type_name, operation.number);
+        else if (operation.name == "sub")
+            text.bindings += fmt::format("({} (add {} (mul {} -1)))", value, operands.at(0), operands.at(1));
+        else if (operation.name == "neg")
+            text.bindings += fmt::format("({} (mul {} -1))", value, operands.at(0));
+        else if (operation.name == "div")
+            text.bindings += fmt::format("({} (mul {} (reciprocal {})))", value, operands.at(0), operands.at(1));
+        else
+            text.bindings += fmt::format("({} ({} {}))", value, operation.name, fmt::join(operands, " "));
+        text.values.push_back(std::move(value));
+    }
+}
+
 bool isTensorType(const DataTypePtr & type)
 {
     size_t rank = 0;
@@ -419,17 +427,51 @@ bool isTensorType(const DataTypePtr & type)
     return rank > 0 && rank <= TE_MAX_RANK && TensorLayout::isSupportedElementType(element_type->getTypeId());
 }
 
+std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type)
+{
+    TensorShape shape;
+    size_t num_elements = 1;
+    const IDataType * element_type = type.get();
+    while (true)
+    {
+        if (const auto * fixed_array = typeid_cast<const DataTypeFixedArray *>(element_type))
+        {
+            const size_t size = fixed_array->getArraySize();
+            if (size == 0 || size > TensorLayout::MAX_VALUE_BYTES / sizeof(Float64) / num_elements)
+                return {};
+            num_elements *= size;
+            shape.sizes.push_back(size);
+            element_type = fixed_array->getNestedType().get();
+        }
+        else if (const auto * array = typeid_cast<const DataTypeArray *>(element_type))
+        {
+            shape.sizes.push_back(TensorShape::UNKNOWN_SIZE);
+            element_type = array->getNestedType().get();
+        }
+        else
+            break;
+    }
+    shape.element_type = element_type->getTypeId();
+    if (shape.sizes.empty() || shape.sizes.size() > TE_MAX_RANK || !TensorLayout::isSupportedElementType(shape.element_type))
+        return {};
+    return shape;
+}
+
 namespace
 {
 
 /// Null if the function is not a sum of products of tensors with elements of the type of the result, or if Tensor Engine does not support it.
-std::shared_ptr<const EinsumOperation> tryGetEinsumOperation(const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type)
+std::shared_ptr<const EinsumOperation>
+tryGetEinsumOperation(const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type, bool allow_arrays)
 {
     const auto * subscripts = arguments[0].column ? checkAndGetColumnConst<ColumnString>(arguments[0].column.get()) : nullptr;
     if (!subscripts)
         return nullptr;
 
-    const TypeIndex element_type = isTensorType(result_type) ? tryGetTensorLayout(result_type)->element_type : result_type->getTypeId();
+    const auto result_shape = tryGetTensorShape(result_type);
+    if (!allow_arrays && result_shape && result_shape->hasUnknownSizes())
+        return nullptr;
+    const TypeIndex element_type = result_shape ? result_shape->element_type : result_type->getTypeId();
     auto operation = std::make_shared<EinsumOperation>();
     operation->spec = parseEinsumSpec(subscripts->getValue<String>());
     const auto & inputs = operation->spec.inputs;
@@ -437,13 +479,16 @@ std::shared_ptr<const EinsumOperation> tryGetEinsumOperation(const ColumnsWithTy
     for (size_t i = 1; i < arguments.size(); ++i)
     {
         /// It is also not a tensor if it is a lambda function.
-        if (!isTensorType(arguments[i].type))
+        const auto shape = tryGetTensorShape(arguments[i].type);
+        if (!shape || shape->element_type != element_type || (!allow_arrays && shape->hasUnknownSizes()))
             return nullptr;
-        const auto layout = tryGetTensorLayout(arguments[i].type);
-        if (layout->element_type != element_type)
-            return nullptr;
-        for (size_t dim = 0; dim < layout->getRank(); ++dim)
-            operation->sizes[inputs[i - 1][dim]] = layout->shape[dim];
+        for (size_t dim = 0; dim < shape->sizes.size(); ++dim)
+        {
+            /// Tensor Engine checks that the size is the same in the other tensors.
+            auto & size = operation->sizes[inputs[i - 1][dim]];
+            if (size == 0 || size == EinsumSpec::UNKNOWN_SIZE)
+                size = shape->sizes[dim];
+        }
     }
 
     /// It returns its argument, so there is nothing to compute.
@@ -451,24 +496,28 @@ std::shared_ptr<const EinsumOperation> tryGetEinsumOperation(const ColumnsWithTy
         return nullptr;
     if (!isEinsumSupported(operation->spec, operation->sizes))
         return nullptr;
+    if (std::ranges::contains(operation->sizes, EinsumSpec::UNKNOWN_SIZE)
+        && !makeEinsumGraph(operation->spec, operation->sizes, VectorWithMemoryTracking<String>(inputs.size()), "").is_supported)
+        return nullptr;
     return operation;
 }
 
 }
 
 std::optional<TensorOperation>
-tryGetTensorOperation(const String & function_name, const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type)
+tryGetTensorOperation(
+    const String & function_name, const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type, bool allow_arrays)
 {
     TensorOperation operation;
     if (function_name == "einsum")
     {
-        operation.einsum = tryGetEinsumOperation(arguments, result_type);
+        operation.einsum = tryGetEinsumOperation(arguments, result_type, allow_arrays);
         if (!operation.einsum)
             return {};
         return operation;
     }
 
-    if (!isTensorType(result_type))
+    if (!isTensorType(result_type) && !(allow_arrays && function_name == "softmax" && tryGetTensorShape(result_type)))
         return {};
     if (function_name == "matmul")
         operation.name = "matmul";
@@ -671,6 +720,103 @@ bool TensorGraphOnGPU::isEqualTo(const TensorGraphOnGPU & other) const
         && impl->model.operation_inputs == other.impl->model.operation_inputs;
 }
 
+namespace
+{
+
+/// Of arrays, whose sizes are not in the type. A `FixedArray` is left to Tensor Engine.
+class FunctionSoftmaxOfArrays final : public IFunction
+{
+public:
+    String getName() const override { return "softmax"; }
+    size_t getNumberOfArguments() const override { return 1; }
+    bool useDefaultImplementationForConstants() const override { return true; }
+    bool useDefaultImplementationForFixedArray() const override { return false; }
+    bool isSuitableForShortCircuitArgumentsExecution(const DataTypesWithConstInfo & /*arguments*/) const override { return true; }
+    DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override { return arguments[0]; }
+
+    ColumnPtr executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr &, size_t) const override
+    {
+        return compute(*arguments[0].column->convertToFullColumnIfConst());
+    }
+
+private:
+    static ColumnPtr compute(const IColumn & column)
+    {
+        if (const auto * fixed_array = typeid_cast<const ColumnFixedArray *>(&column))
+        {
+            const size_t size = fixed_array->getArraySize();
+            const auto & data = fixed_array->getData();
+            auto result = data.isNumeric() ? computeLines(data, data.size() / size, [&](size_t line) { return (line + 1) * size; }) : compute(data);
+            return ColumnFixedArray::create(result, size);
+        }
+        const auto & array = assert_cast<const ColumnArray &>(column);
+        const auto & offsets = array.getOffsets();
+        const auto & data = array.getData();
+        auto result = data.isNumeric() ? computeLines(data, offsets.size(), [&](size_t line) { return offsets[line]; }) : compute(data);
+        return ColumnArray::create(result, array.getOffsetsPtr());
+    }
+
+    template <typename GetEnd>
+    static ColumnPtr computeLines(const IColumn & numbers, size_t num_lines, GetEnd && get_end)
+    {
+        if (typeid_cast<const ColumnFloat32 *>(&numbers))
+            return computeLines(assert_cast<const ColumnFloat32 &>(numbers), num_lines, get_end);
+        return computeLines(assert_cast<const ColumnFloat64 &>(numbers), num_lines, get_end);
+    }
+
+    template <typename T, typename GetEnd>
+    static ColumnPtr computeLines(const ColumnVector<T> & numbers, size_t num_lines, GetEnd && get_end)
+    {
+        const auto & source = numbers.getData();
+        auto column = ColumnVector<T>::create(source.size());
+        auto & result = column->getData();
+        size_t begin = 0;
+        for (size_t line = 0; line < num_lines; ++line)
+        {
+            const size_t end = get_end(line);
+            T largest = -std::numeric_limits<T>::infinity();
+            for (size_t i = begin; i < end; ++i)
+                largest = std::max(largest, source[i]);
+            T sum = 0;
+            for (size_t i = begin; i < end; ++i)
+            {
+                result[i] = std::exp(source[i] - largest);
+                sum += result[i];
+            }
+            for (size_t i = begin; i < end; ++i)
+                result[i] /= sum;
+            begin = end;
+        }
+        return column;
+    }
+};
+
+class SoftmaxOverloadResolver final : public IFunctionOverloadResolver
+{
+public:
+    String getName() const override { return "softmax"; }
+    size_t getNumberOfArguments() const override { return 1; }
+    bool useDefaultImplementationForFixedArray() const override { return false; }
+
+    FunctionBasePtr buildImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type) const override
+    {
+        return FunctionToOverloadResolverAdaptor(getFunction(arguments[0].type)).buildImpl(arguments, result_type);
+    }
+
+    DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override { return getFunction(arguments[0])->getReturnTypeImpl(arguments); }
+
+private:
+    static FunctionPtr getFunction(const DataTypePtr & type)
+    {
+        const auto shape = tryGetTensorShape(type);
+        if (shape && shape->hasUnknownSizes())
+            return std::make_shared<FunctionSoftmaxOfArrays>();
+        return createTensorFunction("softmax", "softmax", 1);
+    }
+};
+
+}
+
 REGISTER_FUNCTION(TensorGraph)
 {
     const FunctionDocumentation::IntroducedIn introduced_in = {27, 1};
@@ -678,15 +824,15 @@ REGISTER_FUNCTION(TensorGraph)
 
     factory.registerFunction(
         "softmax",
-        [](ContextPtr) { return createTensorFunction("softmax", "softmax", 1); },
+        [](ContextPtr) -> FunctionOverloadResolverPtr { return std::make_shared<SoftmaxOverloadResolver>(); },
         FunctionDocumentation{
             .description = R"(
 Turns the numbers of a tensor into probabilities: the exponent of each number, divided by the sum of the exponents along the last axis.
 In a matrix, every row adds up to 1.
 )",
             .syntax = "softmax(tensor)",
-            .arguments = {{"tensor", "A tensor of `Float32` or `Float64`.", {"FixedArray(N, T)"}}},
-            .returned_value = {"A tensor of the same type.", {"FixedArray(N, T)"}},
+            .arguments = {{"tensor", "A tensor of `Float32` or `Float64`.", {"FixedArray(N, T)", "Array(T)"}}},
+            .returned_value = {"A tensor of the same type.", {"FixedArray(N, T)", "Array(T)"}},
             .examples = {{"Probabilities of two classes", R"(
 SELECT softmax([0, 0]::FixedArray(2, Float32)) AS res
 )", R"(

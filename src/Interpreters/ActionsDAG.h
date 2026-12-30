@@ -433,6 +433,11 @@ public:
     void fuseTensorFunctions(
         const UnorderedSetWithMemoryTracking<const Node *> & lazy_executed_nodes = {},
         std::shared_ptr<const ActionsDAG> * unfused_actions_dag = nullptr);
+
+private:
+    void fuseTensorLoops(std::shared_ptr<const ActionsDAG> * unfused_actions_dag);
+
+public:
 #endif
 
     using NodeMapping = UnorderedMapWithMemoryTracking<const Node *, const Node *>;

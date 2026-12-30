@@ -45,7 +45,11 @@ size_t productOf(const Indices & indices, const Indices & sizes)
 {
     size_t result = 1;
     for (size_t index : indices)
+    {
+        if (sizes[index] == EinsumSpec::UNKNOWN_SIZE)
+            return EinsumSpec::UNKNOWN_SIZE;
         result *= sizes[index];
+    }
     return result;
 }
 
@@ -106,14 +110,26 @@ public:
             name = bind(fmt::format("(transpose {} {})", name, fmt::join(permutation, " ")));
         }
         if (shape != shapeOf(order))
-            name = bind(fmt::format("(reshape {} {})", name, fmt::join(shape, " ")));
+            name = reshape(name, shape);
         return name;
+    }
+
+    /// Tensor Engine infers one unknown size.
+    String reshape(const String & name, const Indices & shape)
+    {
+        if (std::ranges::count(shape, EinsumSpec::UNKNOWN_SIZE) > 1)
+            is_supported = false;
+        String dimensions;
+        for (size_t size : shape)
+            dimensions += size == EinsumSpec::UNKNOWN_SIZE ? String(" _") : fmt::format(" {}", size);
+        return bind(fmt::format("(reshape {}{})", name, dimensions));
     }
 
     /// Gives a dimension to each of `indices`.
     Value split(const String & name, Indices indices)
     {
-        return {bind(fmt::format("(reshape {} {})", name, fmt::join(shapeOf(indices), " "))), std::move(indices)};
+        String value = reshape(name, shapeOf(indices));
+        return {std::move(value), std::move(indices)};
     }
 
     /// Sums over the indices that `is_needed` rejects.
@@ -151,6 +167,10 @@ public:
         for (size_t index : b.indices)
             if (!contains(a.indices, index))
                 columns.push_back(index);
+
+        /// Tensor Engine would repeat a dimension of the size 1, while different sizes are an error here.
+        if (productOf(batch, sizes) == EinsumSpec::UNKNOWN_SIZE)
+            is_supported = false;
 
         String product;
         Indices product_shape;
@@ -228,12 +248,14 @@ public:
     }
 
     const String & getBindings() const { return bindings; }
+    bool isSupported() const { return is_supported; }
 
 private:
     const Indices & sizes;
     const String & prefix;
     String bindings;
     size_t num_bindings = 0;
+    bool is_supported = true;
 };
 
 void checkEngineError(int32_t code, const te_error & error)
@@ -321,6 +343,7 @@ EinsumGraph makeEinsumGraph(
         output_groups.emplace_back();
     graph.output = writer.arrange(result, output_groups);
     graph.bindings = writer.getBindings();
+    graph.is_supported = writer.isSupported();
     return graph;
 }
 

@@ -12,6 +12,8 @@
 
 #include <boost/noncopyable.hpp>
 
+#include <algorithm>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string_view>
@@ -52,17 +54,69 @@ struct TensorOperation
     Float64 number = 0;
     /// If it is set, the result is this tensor. It becomes a shared input of the graph.
     std::optional<TensorConstant> constant = std::nullopt;
+    /// If it is not empty, the result is this expression in the text format of Tensor Engine, with `$0`, `$1`, ... for the operands.
+    String expression = {};
+    /// If it is not empty, the result is this shared input of `UInt32`.
+    VectorWithMemoryTracking<UInt32> indices = {};
+    /// If it is set, the result is the state of a loop with this number, see `TensorLoop`.
+    std::optional<size_t> state = std::nullopt;
 };
 
 using TensorOperations = VectorWithMemoryTracking<TensorOperation>;
 
+/// A shared input that belongs to an operation: a constant tensor, or numbers, for example, the positions of a diagonal for `einsum`.
+struct TensorOperationInput
+{
+    std::optional<TensorConstant> constant;
+    VectorWithMemoryTracking<UInt32> indices;
+
+    bool operator==(const TensorOperationInput & other) const
+    {
+        if (constant.has_value() != other.constant.has_value() || indices != other.indices)
+            return false;
+        return !constant || (constant->column == other.constant->column && constant->index == other.constant->index);
+    }
+};
+
+/// Parts of a graph in the text format of Tensor Engine.
+struct TensorGraphText
+{
+    String declarations;
+    /// For `let*`.
+    String bindings;
+    /// The names of the arguments and of the results of the operations.
+    VectorWithMemoryTracking<String> values;
+    /// They are declared after the arguments.
+    VectorWithMemoryTracking<TensorOperationInput> inputs;
+};
+
+/// Appends the operations to `text`, which has the arguments. All elements have the same type, because there are no operations that change it.
+void formatTensorOperations(const TensorOperations & operations, TypeIndex element_type, TensorGraphText & text);
+
 /// Whether the values are tensors that Tensor Engine computes with: a (multidimensional) `FixedArray` of `Float32` or `Float64`.
 bool isTensorType(const DataTypePtr & type);
 
+/// A (multidimensional) `FixedArray` or `Array` of numbers.
+struct TensorShape
+{
+    static constexpr UInt64 UNKNOWN_SIZE = std::numeric_limits<UInt64>::max();
+
+    TypeIndex element_type;
+    /// `UNKNOWN_SIZE` for an `Array`.
+    VectorWithMemoryTracking<UInt64> sizes;
+
+    bool hasUnknownSizes() const { return std::ranges::contains(sizes, UNKNOWN_SIZE); }
+};
+
+/// Null if the elements are not `Float32` or `Float64`, if there are no dimensions, or if there are too many or too large ones.
+std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type);
+
 /// The operation, without operands, that a function computes, for example, `add` for `plus` with a tensor as the result.
 /// Its operands are the arguments, except for the subscripts of `einsum`, the first one.
+/// With `allow_arrays`, the dimensions can also be an `Array`, whose size is not known.
 std::optional<TensorOperation>
-tryGetTensorOperation(const String & function_name, const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type);
+tryGetTensorOperation(
+    const String & function_name, const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type, bool allow_arrays = false);
 
 /// The operation for a function of numbers that can be computed for all elements of tensors at once, or an empty string.
 std::string_view tryGetElementwiseTensorOperation(std::string_view function_name);
