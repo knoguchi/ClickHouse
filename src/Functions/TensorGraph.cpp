@@ -225,13 +225,28 @@ public:
         }
     };
 
+    /// A shared input that belongs to an operation: a constant tensor, or the positions of a diagonal for `einsum`.
+    struct OperationInput
+    {
+        std::optional<TensorConstant> constant;
+        VectorWithMemoryTracking<UInt32> diagonal;
+
+        bool operator==(const OperationInput & other) const
+        {
+            if (constant.has_value() != other.constant.has_value() || diagonal != other.diagonal)
+                return false;
+            return !constant || (constant->column == other.constant->column && constant->index == other.constant->index);
+        }
+    };
+
     struct Model
     {
         te_model * model = nullptr;
         String text;
         /// For each argument, `Argument::shared`. The model refers to the data.
         Columns shared;
-        VectorWithMemoryTracking<EinsumGraph::Diagonal> diagonals;
+        /// They follow the shared arguments.
+        VectorWithMemoryTracking<OperationInput> operation_inputs;
 
         Model(const FunctionTensorGraph & function, TypeIndex element_type, const VectorWithMemoryTracking<Argument> & arguments)
         {
@@ -245,16 +260,26 @@ public:
                         .data = argument.tensor->data.data(),
                         .byte_len = argument.tensor->layout->value_bytes});
             }
-            text = function.formatGraph(element_type, arguments, diagonals);
+            text = function.formatGraph(element_type, arguments, operation_inputs);
             VectorWithMemoryTracking<UInt64> diagonal_sizes;
-            diagonal_sizes.reserve(diagonals.size());
-            for (const auto & diagonal : diagonals)
+            diagonal_sizes.reserve(operation_inputs.size());
+            for (const auto & input : operation_inputs)
             {
-                diagonal_sizes.push_back(diagonal.positions.size());
+                if (input.constant)
+                {
+                    const auto & layout = *input.constant->layout;
+                    const TensorArgument tensors(*input.constant->column, input.constant->layout);
+                    shared_inputs.push_back({
+                        .descriptor = TensorEngine::makeDescriptor(layout),
+                        .data = tensors.data.data() + input.constant->index * layout.value_bytes,
+                        .byte_len = layout.value_bytes});
+                    continue;
+                }
+                diagonal_sizes.push_back(input.diagonal.size());
                 shared_inputs.push_back({
                     .descriptor = {.dtype = TE_UINT32, .rank = 1, .shape = &diagonal_sizes.back()},
-                    .data = diagonal.positions.data(),
-                    .byte_len = diagonal.positions.size() * sizeof(UInt32)});
+                    .data = input.diagonal.data(),
+                    .byte_len = input.diagonal.size() * sizeof(UInt32)});
             }
             te_error error;
             function.checkError(te_model_load(text.data(), text.size(), shared_inputs.data(), shared_inputs.size(), &model, &error), error);
@@ -284,11 +309,11 @@ private:
         return model;
     }
 
-    /// All elements have the same type, because there are no operations that change it. `diagonals` are declared after the arguments.
+    /// All elements have the same type, because there are no operations that change it. `operation_inputs` are declared after the arguments.
     String formatGraph(
         TypeIndex element_type,
         const VectorWithMemoryTracking<Argument> & arguments,
-        VectorWithMemoryTracking<EinsumGraph::Diagonal> & diagonals) const
+        VectorWithMemoryTracking<OperationInput> & operation_inputs) const
     {
         const std::string_view type_name = element_type == TypeIndex::Float32 ? "Float32" : "Float64";
         String declarations;
@@ -318,8 +343,13 @@ private:
                 for (auto & diagonal : graph.diagonals)
                 {
                     declarations += fmt::format("(shared {} UInt32 ({}))", diagonal.name, diagonal.positions.size());
-                    diagonals.push_back(std::move(diagonal));
+                    operation_inputs.push_back({.constant = std::nullopt, .diagonal = std::move(diagonal.positions)});
                 }
+            }
+            else if (operation.constant)
+            {
+                declarations += fmt::format("(shared {} {} ({}))", value, type_name, fmt::join(operation.constant->layout->shape, " "));
+                operation_inputs.push_back({.constant = operation.constant, .diagonal = {}});
             }
             else if (operation.name == "scalar")
                 bindings += fmt::format("({} (scalar {} {}))", value, type_name, operation.number);
@@ -632,7 +662,7 @@ bool TensorGraphOnGPU::isEqualTo(const TensorGraphOnGPU & other) const
 {
     /// The text has the subscripts of `einsum` as operations, and the shapes of the constants. The shapes of the arguments follow from the columns.
     return impl->model.text == other.impl->model.text && impl->model.shared == other.impl->model.shared
-        && std::ranges::equal(impl->model.diagonals, other.impl->model.diagonals, {}, &EinsumGraph::Diagonal::positions, &EinsumGraph::Diagonal::positions);
+        && impl->model.operation_inputs == other.impl->model.operation_inputs;
 }
 
 REGISTER_FUNCTION(TensorGraph)

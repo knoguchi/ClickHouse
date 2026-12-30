@@ -4,6 +4,7 @@
 
 #if USE_TENSOR_ENGINE
 
+#include <Columns/IColumn_fwd.h>
 #include <Core/ColumnsWithTypeAndName.h>
 #include <Core/Types.h>
 #include <DataTypes/IDataType.h>
@@ -24,20 +25,33 @@ using FunctionBasePtr = std::shared_ptr<const IFunctionBase>;
 class IFunctionOverloadResolver;
 using FunctionOverloadResolverPtr = std::shared_ptr<IFunctionOverloadResolver>;
 
+struct TensorLayout;
+using TensorLayoutPtr = std::shared_ptr<const TensorLayout>;
+
 /// The subscripts of `einsum` with the sizes of the indices.
 struct EinsumOperation;
+
+/// The tensor in the row `index` of a column.
+struct TensorConstant
+{
+    ColumnPtr column;
+    size_t index = 0;
+    TensorLayoutPtr layout;
+};
 
 /// An operation in a graph of Tensor Engine.
 struct TensorOperation
 {
     /// In the text format of Tensor Engine, for example, `matmul`, or one of `scalar`, `sub`, `neg` and `div`, which are translated to it.
-    /// Not used for `einsum`, which takes several operations of the engine.
+    /// Not used for `einsum`, which takes several operations of the engine, and for `constant`.
     std::string_view name;
     std::shared_ptr<const EinsumOperation> einsum;
     /// The number `i` is the argument `i` of the function if there is one, and otherwise the result of the operation `i - number of arguments`.
     VectorWithMemoryTracking<size_t> operands;
     /// The value of `scalar`.
     Float64 number = 0;
+    /// If it is set, the result is this tensor. It becomes a shared input of the graph.
+    std::optional<TensorConstant> constant = std::nullopt;
 };
 
 using TensorOperations = VectorWithMemoryTracking<TensorOperation>;
@@ -59,9 +73,6 @@ FunctionOverloadResolverPtr tryGetTensorArithmetic(std::string_view function_nam
 
 /// A function that computes all operations at once. Its result is the result of the last one.
 FunctionBasePtr createTensorGraphFunction(TensorOperations operations, const ColumnsWithTypeAndName & arguments);
-
-struct TensorLayout;
-using TensorLayoutPtr = std::shared_ptr<const TensorLayout>;
 
 /// Computes all operations at once for tensors and numbers of `Float32` in the memory of the GPU.
 class TensorGraphOnGPU : private boost::noncopyable

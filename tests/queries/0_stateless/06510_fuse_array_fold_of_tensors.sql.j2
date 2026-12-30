@@ -1,0 +1,65 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+SET allow_experimental_fixed_array_type = 1;
+
+DROP TABLE IF EXISTS tensors;
+CREATE TABLE tensors (i Int32, f Float32, a FixedArray(4, Float32), m FixedArray(4, 4, Float32), d FixedArray(4, Float64)) ENGINE = Memory SETTINGS allow_experimental_fixed_array_type = 1;
+INSERT INTO tensors SELECT
+    number,
+    number / 1000,
+    arrayMap(x -> sin(number * 4 + x), range(4)),
+    arrayMap(x -> arrayMap(y -> sin(number + x * 4 + y), range(4)), range(4)),
+    arrayMap(x -> sin(number * 4 + x), range(4))
+FROM numbers(1000);
+
+{% set constants = "WITH arrayMap(x -> cos(x), range(4))::FixedArray(4, Float32) AS b, arrayMap(x -> arrayMap(y -> sin(x * 4 + y), range(4)), range(4))::FixedArray(4, 4, Float32) AS w,
+    arrayMap(z -> arrayMap(x -> arrayMap(y -> sin(z * 16 + x * 4 + y), range(4)), range(4)), range(3))::FixedArray(3, 4, 4, Float32) AS ws, [w, w + 1] AS wa" -%}
+SELECT 'Known values';
+WITH materialize([1, 2]::FixedArray(2, Float32)) AS v, [[0, 1], [1, 0]]::FixedArray(2, 2, Float32) AS s
+SELECT arrayFold((h, i) -> einsum('k,kj->j', h, s) * i, [1, 2, 3], v) AS r1, arrayFold((h, x, y) -> h * x + y, [2, 3], [1, 10], v) AS r2,
+    arrayFold((h, i) -> h + 1, emptyArrayUInt8(), v) AS r3, arrayFold((h, e) -> h + e, [[1, 2], [10, 20]]::FixedArray(2, 2, Float32), v) AS r4;
+
+SELECT 'Folds that are computed as one graph';
+{% set queries = [
+    ("arrayFold((h, i) -> softmax(einsum('k,kj->j', h, w) + b), range(3), a)", "fused"),
+    ("arrayFold((h, i) -> matmul(h, w) * i, [0.5, 0.25], a)", "fused"),
+    ("arrayFold((h, x) -> softmax(einsum('k,kj->j', h, x)), ws, a)", "fused"),
+    ("arrayFold((h, x, i) -> softmax(einsum('k,kj->j', h, x) + b * i), wa, [1, 2], a)", "fused"),
+    ("arrayFold((h, x) -> arrayMap(y -> 1 / (1 + exp(-y)), einsum('k,kj->j', h, x)), ws, a)", "fused"),
+    ("arrayFold((h, x) -> arrayMap((y, z) -> y * f + z, h, b), ws, a)", "fused"),
+    ("arrayFold((h, x) -> einsum('k,kj->j', h, m) * 0.5, ws, a)", "fused"),
+    ("softmax(arrayFold((h, x) -> einsum('k,kj->j', h, x), ws, a + b))", "fused"),
+    ("arrayFold((h, x) -> arrayFold((g, i) -> softmax(einsum('k,kj->j', g, x)), [1, 2], h), ws, a)", "fused"),
+    ("arrayFold((h, i) -> h * 0.5, range(3), d)", "fused"),
+    ("arrayFold((h, i) -> softmax(h), range(i % 3), a)", "separate"),
+    ("arrayFold((h, i) -> h * h[1], [1, 2], a)", "separate"),
+    ("arrayFold((h, i) -> a, [1, 2], a)", "separate"),
+] -%}
+{% for query, kind in queries -%}
+{% for fuse in [0, 1] -%}
+{{ constants }} SELECT ignore({{ query }}) FROM tensors FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = {{ fuse }}, log_comment = 'array_fold_{{ "%02d" | format(loop.index0) }}_{{ query | replace("'", "") }}';
+{% endfor -%}
+{% endfor -%}
+SYSTEM FLUSH LOGS query_log;
+SELECT expected, if(functions[1] = functions[2], 'separate', 'fused') = expected, query
+FROM
+(
+    SELECT substring(log_comment, 15) AS query, arrayMap(x -> x.2, arraySort(groupArray((log_comment, ProfileEvents['FunctionExecute'])))) AS functions,
+        if(query IN ({% for query, kind in queries if kind == "fused" %}'{{ query | replace("'", "") }}'{{ ", " if not loop.last }}{% endfor %}), 'fused', 'separate') AS expected
+    FROM system.query_log
+    WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'array\\_fold\\_%'
+    GROUP BY query
+)
+ORDER BY ALL;
+
+SELECT 'The same results with and without a graph, except for rounding';
+{% for query, kind in queries -%}
+SELECT arrayMax(arrayMap((x, y) -> abs(x - y) / greatest(1, abs(y)), numbers[1], numbers[2])) < 1e-4, length(numbers[1]), length(numbers[2]) FROM (SELECT [
+{% for fuse in [1, 0] %}    (SELECT groupArrayArray(result::Array(Float64)) FROM ({{ constants }} SELECT {{ query }} AS result FROM tensors ORDER BY i) SETTINGS fuse_tensor_functions = {{ fuse }}){{ "," if not loop.last }}
+{% endfor %}] AS numbers);
+{% endfor %}
+SELECT 'Errors';
+SELECT arrayFold((h, x, y) -> h * x + y, [1, 2], [1], a) FROM tensors; -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+
+DROP TABLE tensors;

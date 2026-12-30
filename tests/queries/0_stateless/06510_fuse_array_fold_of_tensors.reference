@@ -1,0 +1,31 @@
+Known values
+[12,6]	[19,25]	[1,2]	[12,24]
+Folds that are computed as one graph
+fused	1	arrayFold((h, i) -> h * 0.5, range(3), d)
+fused	1	arrayFold((h, i) -> matmul(h, w) * i, [0.5, 0.25], a)
+fused	1	arrayFold((h, i) -> softmax(einsum(k,kj->j, h, w) + b), range(3), a)
+fused	1	arrayFold((h, x) -> arrayFold((g, i) -> softmax(einsum(k,kj->j, g, x)), [1, 2], h), ws, a)
+fused	1	arrayFold((h, x) -> arrayMap((y, z) -> y * f + z, h, b), ws, a)
+fused	1	arrayFold((h, x) -> arrayMap(y -> 1 / (1 + exp(-y)), einsum(k,kj->j, h, x)), ws, a)
+fused	1	arrayFold((h, x) -> einsum(k,kj->j, h, m) * 0.5, ws, a)
+fused	1	arrayFold((h, x) -> softmax(einsum(k,kj->j, h, x)), ws, a)
+fused	1	arrayFold((h, x, i) -> softmax(einsum(k,kj->j, h, x) + b * i), wa, [1, 2], a)
+fused	1	softmax(arrayFold((h, x) -> einsum(k,kj->j, h, x), ws, a + b))
+separate	1	arrayFold((h, i) -> a, [1, 2], a)
+separate	1	arrayFold((h, i) -> h * h[1], [1, 2], a)
+separate	1	arrayFold((h, i) -> softmax(h), range(i % 3), a)
+The same results with and without a graph, except for rounding
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+1	4000	4000
+Errors
