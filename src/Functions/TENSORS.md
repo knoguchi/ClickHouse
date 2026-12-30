@@ -30,8 +30,9 @@ data type, the subscripts and `einsum`.
 
 ## What is a graph today
 
-- **Nested functions** (`fuseTensorFunctions.cpp`): `einsum`, `matmul`, `softmax`, `arrayMap`, `arraySum`, `exp`, `sqrt`, `negate` and `+ - * /` of
-  tensors become one function. `arrayFold` over constant arrays is unrolled into it.
+- **Nested functions** (`fuseTensorFunctions.cpp`): `einsum`, `matmul`, `softmax`, `arrayMap`, `arraySum`, `arraySlice` with
+  constant numbers, `L2Norm`, `L2SquaredNorm`, `L2Normalize`, `L2Distance`, `L2SquaredDistance`, `cosineDistance`, `exp`, `sqrt`, `negate`
+  and `+ - * /` of tensors become one function. `arrayFold` over constant arrays is unrolled into it.
 - **Loops** (`TensorLoop.cpp`): `arrayFold` with a tuple as the accumulator. The states, for example a KV cache, stay on the GPU from step
   to step. `TensorLoopBatches.cpp` computes several steps at once, for example all tokens of a prompt.
 - **Between `WHERE` and `GROUP BY`** (`GPUTensorStep.cpp`): graphs of `Float32` tensors are computed without a copy to the host.
@@ -95,12 +96,12 @@ These need no change in TE.
 | --- | --- |
 | `arraySum` (done), `arrayAvg`, `arrayDotProduct` | `reduce_sum`, `matmul` |
 | `arrayMaxIndex`, `arrayMinIndex`, `arrayTopK`, `arrayBottomK` | `top_k_indices`, `top_k_values` |
-| `arraySlice`, `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayRotateLeft`, `arrayRotateRight` | `slice`, `concat` |
+| `arraySlice` (done), `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayRotateLeft`, `arrayRotateRight` | `slice`, `concat` |
 | `arrayReverse`, `reverse`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations`, `arrayElement` | `gather` |
 | `arrayTranspose`, `arrayFlatten` | `transpose`, `reshape` |
 | `arrayDifference` | `slice`, `add`, `mul` |
 | `length`, `empty`, `notEmpty`, `arrayFlattenedLength`, `arrayEnumerate`, `range`, `arrayWithConstant`, `replicate` | Constants, if the arguments are |
-| `L2Norm`, `L2SquaredNorm`, `L2Distance`, `L2SquaredDistance`, `L2Normalize`, `cosineDistance` | `reduce_sum`, `mul`, `sqrt`, `reciprocal` |
+| `L2Norm`, `L2SquaredNorm`, `L2Distance`, `L2SquaredDistance`, `L2Normalize`, `cosineDistance` (all done) | `reduce_sum`, `mul`, `sqrt`, `reciprocal` |
 | `arrayZip`, `arrayZipUnaligned` | None: several tensors in ClickHouse |
 | `arrayReduce`, `arrayReduceInRanges` | Those of the aggregate function, if it has any |
 
@@ -137,9 +138,10 @@ They are at the end of a pipeline, or the size of the result depends on the data
 ### Order of the work
 
 1. ClickHouse: derive shapes in the fusion instead of looking at the types, and `arraySum`. Done.
-2. ClickHouse: the `L2` distances and `cosineDistance`, `arraySlice`, then the rest of the first table.
-3. TE: comparison and selection, which most of the functions in the second table need. ClickHouse then translates them.
-4. TE: `reduce_max` and `reduce_min`, cumulative operators, sort, random numbers, `reduce_prod`, `abs`.
+2. ClickHouse: the `L2` distances and `cosineDistance`, `arraySlice`. Done.
+3. ClickHouse: the rest of the first table.
+4. TE: comparison and selection, which most of the functions in the second table need. ClickHouse then translates them.
+5. TE: `reduce_max` and `reduce_min`, cumulative operators, sort, random numbers, `reduce_prod`, `abs`.
 
 ## Measurements
 
@@ -157,6 +159,14 @@ The 40 tokens that were compared are equal to those of a NumPy implementation.
 
 Most of the 0.25 s is the analysis and the planning of the query, which gives names to values with nested lambdas.
 
+## When a graph is slower
+
+On the CPU, TE calls every operation for every row, so a graph of short vectors can be slower than the functions of ClickHouse. For the norms
+and distances this is so below about 256 elements, so shorter ones are computed as usual, except in lambda functions, loops and on the GPU.
+Graphs of other functions, such as `arraySum`, can be slower for vectors of about 8 elements, and are not excluded.
+
+A graph without products of matrices is computed in batches of rows that fit in the cache of the CPU.
+
 ## Tests
 
-`06502` to `06520` in `tests/queries/0_stateless`. `06503`, `06509`, `06511` and `06520` need a GPU.
+`06502` to `06522` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520` and `06522` need a GPU.

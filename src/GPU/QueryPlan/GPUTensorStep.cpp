@@ -19,6 +19,7 @@
 #include <Functions/TensorArgument.h>
 #include <Functions/TensorEngine.h>
 #include <IO/Operators.h>
+#include <Interpreters/castColumn.h>
 #include <Interpreters/fuseTensorFunctions.h>
 #include <Processors/ISimpleTransform.h>
 #include <Processors/QueryPlan/QueryPlanFormat.h>
@@ -412,16 +413,24 @@ std::optional<NameAndTypePair> GPUTensorExpressions::addGraph(const ActionsDAG::
 
     GPUTensorGraph added;
     ColumnsWithTypeAndName arguments;
-    for (const auto * operand : function->operands)
+    for (size_t i = 0; i < function->operands.size(); ++i)
     {
+        const auto * operand = function->operands[i];
+        const auto & type = function->operand_types[i];
         const bool is_constant = constantOf(*operand) != nullptr;
+        if (is_constant && !type->equals(*operand->result_type))
+        {
+            const auto column = castColumn({constantOf(*operand)->getDataColumnPtr(), operand->result_type, operand->result_name}, type);
+            arguments.emplace_back(ColumnConst::create(column, 1), type, operand->result_name);
+            continue;
+        }
         if (!is_constant && operand->type != ActionsDAG::ActionType::INPUT)
             return {};
         arguments.emplace_back(is_constant ? operand->column : nullptr, operand->result_type, operand->result_name);
         if (!is_constant)
             added.columns.emplace_back(operand->result_name, operand->result_type);
     }
-    added.graph = TensorGraphOnGPU::tryCreate(function->operations, arguments);
+    added.graph = TensorGraphOnGPU::tryCreate(function->operations, arguments, /*has_number_as_result=*/ function->shape.sizes.empty());
     if (!added.graph)
         return {};
 

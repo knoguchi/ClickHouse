@@ -70,6 +70,8 @@ namespace
 constexpr size_t min_batch_rows = 64;
 constexpr size_t max_batch_rows_of_graph = 4096;
 constexpr size_t max_batch_bytes = 64 << 20;
+/// For graphs without products of matrices. Several intermediate results fit in the cache of the CPU.
+constexpr size_t max_batch_bytes_without_products = 512 << 10;
 constexpr size_t max_cached_models = 4;
 
 DataTypePtr getNumberType(TypeIndex element_type)
@@ -84,8 +86,8 @@ DataTypePtr getNumberType(TypeIndex element_type)
 class FunctionTensorGraph final : public IFunction
 {
 public:
-    FunctionTensorGraph(String name_, size_t num_arguments_, TensorOperations operations_)
-        : name(std::move(name_)), num_arguments(num_arguments_), operations(std::move(operations_))
+    FunctionTensorGraph(String name_, size_t num_arguments_, TensorOperations operations_, bool has_number_as_result_)
+        : name(std::move(name_)), num_arguments(num_arguments_), operations(std::move(operations_)), has_number_as_result(has_number_as_result_)
     {
     }
 
@@ -182,7 +184,9 @@ public:
         /// The results of the operations are stored for all rows of a batch, so large batches do not fit in the cache of the CPU.
         /// For small ones, the preparation of `matmul`, which copies the matrix, takes longer than the computation.
         size_t max_batch_rows = input_rows_count;
-        if (operations.size() > 1)
+        if (operations.size() > 1 && !hasProducts())
+            max_batch_rows = std::clamp<size_t>(max_batch_bytes_without_products / std::max<size_t>(max_value_bytes, 1), 1, max_batch_rows_of_graph);
+        else if (operations.size() > 1)
             max_batch_rows = std::clamp<size_t>(max_batch_bytes / std::max<size_t>(max_value_bytes, 1), min_batch_rows, max_batch_rows_of_graph);
 
         const auto model = getModel(element_type, inputs);
@@ -217,8 +221,15 @@ public:
         return result;
     }
 
+    /// Whether there are products of matrices, which `einsum` of more than one tensor can be.
+    bool hasProducts() const
+    {
+        return std::ranges::any_of(operations, [](const auto & operation)
+            { return operation.name == "matmul" || (operation.einsum && operation.einsum->spec.inputs.size() > 1); });
+    }
+
     /// In the graph, it is a tensor of the shape `[1]`.
-    bool hasNumberAsResult() const { return operations.back().einsum && operations.back().einsum->spec.output.empty(); }
+    bool hasNumberAsResult() const { return has_number_as_result; }
 
     /// Either tensors or numbers. The batches refer to the data of the column.
     struct Argument
@@ -356,6 +367,7 @@ private:
     const String name;
     const size_t num_arguments;
     const TensorOperations operations;
+    const bool has_number_as_result;
 
     /// The types of the arguments are the same for all calls. Guarded by `models_mutex`, since all threads of the query use the function.
     mutable std::mutex models_mutex;
@@ -406,7 +418,7 @@ FunctionPtr createTensorFunction(String name, std::string_view operation, size_t
     TensorOperation result{.name = operation, .einsum = nullptr, .operands = {}, .number = 0};
     for (size_t i = 0; i < num_arguments; ++i)
         result.operands.push_back(i);
-    return std::make_shared<FunctionTensorGraph>(std::move(name), num_arguments, TensorOperations{std::move(result)});
+    return std::make_shared<FunctionTensorGraph>(std::move(name), num_arguments, TensorOperations{std::move(result)}, /*has_number_as_result=*/ false);
 }
 
 }
@@ -718,7 +730,7 @@ FunctionBasePtr createTensorGraphFunction(
         is_converted = true;
     }
     auto graph = FunctionToOverloadResolverAdaptor(
-        std::make_shared<FunctionTensorGraph>("tensorGraph", arguments.size(), std::move(operations))).build(tensors);
+        std::make_shared<FunctionTensorGraph>("tensorGraph", arguments.size(), std::move(operations), !isTensorType(tensor_result_type))).build(tensors);
     if (!graph->getResultType()->equals(*tensor_result_type))
         throw Exception(
             ErrorCodes::LOGICAL_ERROR, "Unexpected type of a graph of tensors: {}, expected {}",
@@ -737,8 +749,8 @@ struct TensorGraphOnGPU::Impl
     TensorLayoutPtr result;
     size_t num_operations;
 
-    Impl(TensorOperations operations, const VectorWithMemoryTracking<FunctionTensorGraph::Argument> & arguments, VectorWithMemoryTracking<TensorLayoutPtr> layouts_, size_t num_operations_)
-        : function("tensorGraph", arguments.size(), std::move(operations))
+    Impl(TensorOperations operations, const VectorWithMemoryTracking<FunctionTensorGraph::Argument> & arguments, VectorWithMemoryTracking<TensorLayoutPtr> layouts_, size_t num_operations_, bool has_number_as_result)
+        : function("tensorGraph", arguments.size(), std::move(operations), has_number_as_result)
         , model(function, TypeIndex::Float32, arguments)
         , layouts(std::move(layouts_))
         , num_operations(num_operations_)
@@ -756,7 +768,7 @@ TensorGraphOnGPU::TensorGraphOnGPU(std::unique_ptr<const Impl> impl_) : impl(std
 TensorGraphOnGPU::~TensorGraphOnGPU() = default;
 
 std::shared_ptr<const TensorGraphOnGPU>
-TensorGraphOnGPU::tryCreate(const TensorOperations & operations, const ColumnsWithTypeAndName & arguments)
+TensorGraphOnGPU::tryCreate(const TensorOperations & operations, const ColumnsWithTypeAndName & arguments, bool has_number_as_result)
 {
     if (!TensorEngine::shares_gpu)
         return nullptr;
@@ -817,7 +829,7 @@ TensorGraphOnGPU::tryCreate(const TensorOperations & operations, const ColumnsWi
         all_operations.push_back(std::move(operation));
     }
 
-    auto impl = std::make_unique<Impl>(std::move(all_operations), inputs, std::move(layouts), operations.size());
+    auto impl = std::make_unique<Impl>(std::move(all_operations), inputs, std::move(layouts), operations.size(), has_number_as_result);
     const DataTypePtr result_type = impl->function.getReturnTypeImpl(types);
     impl->result = impl->function.hasNumberAsResult()
         ? std::make_shared<const TensorLayout>(result_type->getTypeId(), VectorWithMemoryTracking<UInt64>{1})

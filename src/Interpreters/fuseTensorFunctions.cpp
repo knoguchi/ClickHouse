@@ -169,6 +169,9 @@ std::optional<size_t> tryGetTupleElement(const Node & node)
     return number - 1;
 }
 
+/// The norms and distances of `Array` are faster than a graph for shorter vectors, because Tensor Engine calls each operation for every row.
+constexpr size_t min_size_of_vectors_for_graph = 256;
+
 /// Longer loops are left to `arrayFold`.
 constexpr size_t max_operations_of_fold = 1000;
 
@@ -250,6 +253,42 @@ public:
         if (!result || function.operations.empty() || result->number + 1 != function.operands.size() + function.operations.size())
             return {};
         function.shape = {.element_type = first->element_type, .sizes = is_sum ? Sizes{} : result->sizes};
+        return function;
+    }
+
+    static bool isDistance(std::string_view name)
+    {
+        return name == "L2Norm" || name == "L2SquaredNorm" || name == "L2Normalize" || name == "L2Distance" || name == "L2SquaredDistance"
+            || name == "cosineDistance";
+    }
+
+    /// A norm or a distance of vectors, or `arraySlice`.
+    static bool isTranslatedCall(std::string_view name) { return isDistance(name) || name == "arraySlice"; }
+
+    static std::optional<TensorFunction> tryTranslateCall(const Node & node, const GetShape & get_shape)
+    {
+        const bool is_distance = isDistance(node.function_base->getName());
+        VectorWithMemoryTracking<TensorShape> shapes;
+        for (size_t i = 0; i < (is_distance ? node.children.size() : 1); ++i)
+        {
+            auto shape = get_shape(node.children[i]);
+            if (!shape || shape->sizes.empty() || (!shapes.empty() && shapes[0].element_type != shape->element_type))
+                return {};
+            shapes.push_back(std::move(*shape));
+        }
+
+        LambdaTranslator translator(shapes.at(0).element_type, &get_shape);
+        auto & function = translator.function;
+        Values operands;
+        for (size_t i = 0; i < shapes.size(); ++i)
+        {
+            operands.push_back({.number = i, .is_mapped = false, .sizes = shapes[i].sizes});
+            function.operands.push_back(node.children[i]);
+        }
+        const auto result = translator.addCall(node, operands, {});
+        if (!result)
+            return {};
+        function.shape = {.element_type = shapes[0].element_type, .sizes = result->sizes};
         return function;
     }
 
@@ -1303,6 +1342,8 @@ private:
             return translateNestedArrayFold(node, scope);
         if (name == "arraySum")
             return translateSum(node, scope);
+        if (isTranslatedCall(name))
+            return translateCall(node, scope);
         if (name == "einsum" || name == "matmul")
             return translateProduct(node, scope);
         if (loop)
@@ -1398,6 +1439,121 @@ private:
         auto result = addOperation(std::move(*operation), array.is_mapped);
         result.sizes.assign(array.sizes.begin(), array.sizes.end() - 1);
         return result;
+    }
+
+    /// `name` is one of the elementwise operations. The operands are broadcast.
+    Value addElementwise(std::string_view name, const Values & operands)
+    {
+        TensorOperation operation;
+        operation.name = name;
+        Value result{.number = 0, .is_mapped = false};
+        for (const auto & operand : operands)
+        {
+            operation.operands.push_back(operand.number);
+            result.is_mapped |= operand.is_mapped;
+            result.sizes = broadcastSizes(result.sizes, operand.sizes);
+        }
+        result.number = addOperation(std::move(operation), result.is_mapped).number;
+        return result;
+    }
+
+    /// The operands are vectors, with the additional dimensions if they are mapped.
+    std::optional<Value> addDistance(std::string_view name, const Values & vectors)
+    {
+        /// Different sizes are an error, which the function reports.
+        if (vectors.size() > 1
+            && (vectors[0].sizes.back() == TensorShape::UNKNOWN_SIZE || vectors[0].sizes.back() != vectors[1].sizes.back()))
+            return {};
+
+        const auto dot_product = [&](const Value & x, const Value & y) { return addSum(addElementwise("mul", {x, y})); };
+        if (name == "cosineDistance")
+        {
+            const auto product = dot_product(vectors.at(0), vectors.at(1));
+            const auto lhs = dot_product(vectors[0], vectors[0]);
+            const auto rhs = dot_product(vectors[1], vectors[1]);
+            if (!product || !lhs || !rhs)
+                return {};
+            const auto similarity = addElementwise("div", {*product, addElementwise("sqrt", {addElementwise("mul", {*lhs, *rhs})})});
+            TensorOperation one;
+            one.name = "scalar";
+            one.number = 1;
+            return addElementwise("sub", {addOperation(std::move(one), /*is_mapped=*/ false), similarity});
+        }
+
+        const auto vector = vectors.size() == 1 ? vectors[0] : addElementwise("sub", vectors);
+        const auto squared = dot_product(vector, vector);
+        if (!squared || name == "L2SquaredNorm" || name == "L2SquaredDistance")
+            return squared;
+        auto norm = addElementwise("sqrt", {*squared});
+        if (name != "L2Normalize")
+            return norm;
+        /// A number for the vector has to be aligned with its elements. If it is not mapped, it already has a dimension of the size 1.
+        if (norm.is_mapped)
+        {
+            String dimensions;
+            for (size_t i = 0; i < norm.sizes.size(); ++i)
+                dimensions += fmt::format(" (size {})", i);
+            auto aligned = addExpression(fmt::format("(reshape $0{} 1)", dimensions), {norm.number}, {.kind = LoopKind::AddDimension});
+            aligned.is_mapped = true;
+            aligned.sizes = std::move(norm.sizes);
+            aligned.sizes.push_back(1);
+            norm = std::move(aligned);
+        }
+        return addElementwise("div", {vector, norm});
+    }
+
+    /// `arraySlice(array, offset[, length])` with constant numbers. It cuts the first dimension of the array, which has `rank` of them.
+    std::optional<Value> addSlice(const Node & node, const Value & array, size_t rank, const Scope & scope)
+    {
+        const size_t axis = array.sizes.size() - rank;
+        const auto offset = tryGetInteger(node.children.at(1), scope);
+        const auto length = node.children.size() > 2 ? tryGetInteger(node.children[2], scope) : std::nullopt;
+        if (!offset || *offset == 0 || (node.children.size() > 2 && !length) || array.sizes[axis] == TensorShape::UNKNOWN_SIZE)
+            return {};
+
+        /// Negative numbers count from the end. What is outside of the array is ignored.
+        const Int64 size = array.sizes[axis];
+        Int64 begin = *offset > 0 ? *offset - 1 : size + *offset;
+        Int64 end = size;
+        if (length)
+            end = *length >= 0 ? begin + *length : size + *length;
+        begin = std::max<Int64>(begin, 0);
+        end = std::min(end, size);
+        /// There are no empty tensors.
+        if (begin >= end)
+            return {};
+
+        const UInt64 result_size = end - begin;
+        auto result = addExpression(
+            fmt::format("(slice $0 {} {} {})", axis, begin, result_size), {array.number},
+            {.kind = LoopKind::Slice, .number = static_cast<Int64>(axis), .shape = {static_cast<UInt64>(begin), result_size}});
+        result.is_mapped = array.is_mapped;
+        result.sizes = array.sizes;
+        result.sizes[axis] = result_size;
+        return result;
+    }
+
+    std::optional<Value> addCall(const Node & node, const Values & operands, const Scope & scope)
+    {
+        const String & name = node.function_base->getName();
+        const size_t rank = getRank(node.children.at(0)->result_type);
+        if (name == "arraySlice")
+            return addSlice(node, operands.at(0), rank, scope);
+        return rank == 1 ? addDistance(name, operands) : std::nullopt;
+    }
+
+    std::optional<Value> translateCall(const Node & node, Scope & scope)
+    {
+        Values operands;
+        for (size_t i = 0; i < (isDistance(node.function_base->getName()) ? node.children.size() : 1); ++i)
+        {
+            const auto & type = node.children[i]->result_type;
+            const auto operand = getRank(type) != 0 && isIntermediateType(type) ? translate(node.children[i], scope) : std::nullopt;
+            if (!operand)
+                return {};
+            operands.push_back(*operand);
+        }
+        return addCall(node, operands, scope);
     }
 
     /// `arraySum(array)` or `arraySum(lambda, array, ...)`
@@ -1595,6 +1751,8 @@ std::optional<TensorFunction> tryGetFunction(const Node & node, const GetShape &
         return LambdaTranslator::tryTranslateMap(node, get_shape);
     if (name == "arrayFold")
         return LambdaTranslator::tryTranslateFold(node, get_shape);
+    if (LambdaTranslator::isTranslatedCall(name))
+        return LambdaTranslator::tryTranslateCall(node, get_shape);
 
     ColumnsWithTypeAndName arguments;
     for (const auto * child : node.children)
@@ -1617,6 +1775,9 @@ std::optional<TensorFunction> tryGetFunction(const Node & node, const GetShape &
 class TensorFunctions
 {
 public:
+    /// With `only_if_faster`, the functions that are faster on their own are not included.
+    explicit TensorFunctions(bool only_if_faster_) : only_if_faster(only_if_faster_) { }
+
     /// Null if it is not a function of tensors.
     const TensorFunction * get(const Node * node)
     {
@@ -1625,9 +1786,19 @@ public:
         {
             checkStackSize();
             auto function = tryGetFunction(*node, get_shape);
+            if (only_if_faster && function && LambdaTranslator::isDistance(node->function_base->getName())
+                && getShape(node->children[0])->sizes[0] < min_size_of_vectors_for_graph)
+                function.reset();
             it = functions.emplace(node, std::move(function)).first;
         }
         return it->second ? &*it->second : nullptr;
+    }
+
+    /// The type that a graph takes for the node. An `Array` whose shape is known is a `FixedArray` there.
+    DataTypePtr getOperandType(const Node * node)
+    {
+        const auto shape = getShape(node);
+        return shape && !shape->sizes.empty() ? makeTensorType(*shape) : node->result_type;
     }
 
     std::optional<TensorShape> getShape(const Node * node)
@@ -1651,6 +1822,7 @@ public:
     }
 
 private:
+    const bool only_if_faster;
     const GetShape get_shape = [this](const Node * node) { return getShape(node); };
     UnorderedMapWithMemoryTracking<const Node *, std::optional<TensorFunction>> functions;
 };
@@ -1743,15 +1915,18 @@ TensorFunction combineFunctions(const Node * root, GetFunction && get_function)
 
 std::optional<TensorFunction> tryGetTensorFunction(const ActionsDAG::Node & node)
 {
-    TensorFunctions functions;
+    TensorFunctions functions(/*only_if_faster=*/ false);
     const auto * root = functions.get(&node);
     if (!root || isWidened(node, *root))
         return {};
-    return combineFunctions(&node, [&](const Node * other) -> const TensorFunction *
+    auto result = combineFunctions(&node, [&](const Node * other) -> const TensorFunction *
     {
         const auto * function = functions.get(other);
         return function && function->shape.element_type == root->shape.element_type ? function : nullptr;
     });
+    for (const auto * operand : result.operands)
+        result.operand_types.push_back(functions.getOperandType(operand));
+    return result;
 }
 
 /// `arrayFold` with a tuple as the accumulator. If only one element of the result is used, the others are not copied from the device.
@@ -1818,7 +1993,7 @@ void ActionsDAG::fuseTensorFunctions(
 {
     fuseTensorLoops(unfused_actions_dag);
 
-    TensorFunctions functions;
+    TensorFunctions functions(/*only_if_faster=*/ true);
     size_t num_functions = 0;
     for (const auto & node : nodes)
         if (const auto * function = functions.get(&node))
@@ -1891,9 +2066,7 @@ void ActionsDAG::fuseTensorFunctions(
         for (const auto * operand : combined.operands)
         {
             arguments.emplace_back(operand->column, operand->result_type, operand->result_name);
-            /// The graph takes an `Array` whose shape is known as a `FixedArray`.
-            const auto shape = functions.getShape(operand);
-            tensor_types.push_back(shape && !shape->sizes.empty() ? makeTensorType(*shape) : operand->result_type);
+            tensor_types.push_back(functions.getOperandType(operand));
         }
 
         auto function = createTensorGraphFunction(

@@ -19,6 +19,8 @@ struct TensorFunction
     /// The number `i` in an operation is the operand `i`, or the result of the operation `i - number of operands`.
     TensorOperations operations;
     ActionsDAG::NodeRawConstPtrs operands;
+    /// The types that the graph takes, if they are asked for: a `FixedArray` for an `Array` whose shape is known.
+    DataTypes operand_types;
     /// `arrayFold`, whose operations are the ones of all steps.
     bool is_loop = false;
     /// Only a conversion to a `FixedArray` of the same shape.

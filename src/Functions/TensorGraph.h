@@ -69,6 +69,10 @@ struct TensorLoopExpression
         Contains,
         /// `Int8` converted to the type of the elements.
         Dequantize,
+        /// A part of the first operand along the axis `number`: `shape` is the first position and the size.
+        Slice,
+        /// The first operand with one more dimension of the size 1 at the end.
+        AddDimension,
     };
 
     Kind kind;
@@ -192,7 +196,8 @@ class TensorGraphOnGPU : private boost::noncopyable
 public:
     /// The arguments with constant columns become a part of the graph.
     /// Null if the GPU does not support the types or an operation, or if there is no GPU.
-    static std::shared_ptr<const TensorGraphOnGPU> tryCreate(const TensorOperations & operations, const ColumnsWithTypeAndName & arguments);
+    static std::shared_ptr<const TensorGraphOnGPU>
+    tryCreate(const TensorOperations & operations, const ColumnsWithTypeAndName & arguments, bool has_number_as_result);
 
     ~TensorGraphOnGPU();
 

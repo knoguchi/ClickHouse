@@ -1,0 +1,105 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+DROP TABLE IF EXISTS tensors;
+CREATE TABLE tensors (i Int32, f Float32, a FixedArray(512, Float32), b FixedArray(512, Float32), m FixedArray(3, 512, Float32), d FixedArray(512, Float64), e FixedArray(512, Float64), v Array(Float64), s FixedArray(4, Float32)) ENGINE = Memory SETTINGS allow_experimental_fixed_array_type = 1;
+INSERT INTO tensors SELECT
+    number,
+    number / 1000,
+    arrayMap(x -> sin(number * 4 + x), range(512)),
+    arrayMap(x -> cos(number * 4 + x), range(512)),
+    arrayMap(x -> arrayMap(y -> sin(number + x * 4 + y), range(512)), range(3)),
+    arrayMap(x -> sin(number * 4 + x), range(512)),
+    arrayMap(x -> cos(number * 4 + x), range(512)),
+    range(number % 5),
+    arrayMap(x -> cos(number * 4 + x), range(4))
+FROM numbers(500);
+
+SELECT 'Known values, and the types do not depend on the graph';
+{% for fuse in [1, 0] -%}
+WITH materialize([0, 3]::FixedArray(2, Float32)) AS x, materialize([3, 7]::FixedArray(2, Float32)) AS y, materialize([[3, 4], [6, 8]]::FixedArray(2, 2, Float64)) AS w
+SELECT L2Distance(x * 2, y + x) AS r1, L2SquaredDistance(x + 0, y) AS r2, L2Norm(x + y) AS r3, L2SquaredNorm(x + y) AS r4, L2Normalize(y - x) AS r5, round(cosineDistance(x + 1, y), 4) AS r6,
+    arrayMap(r -> L2Norm(r), w * 2) AS r7, arrayMap(r -> L2Normalize(r)::FixedArray(2, Float64), w * 5) AS r8, arraySlice(w * 2, 2) AS r9, arraySlice(x + y, -1, 1) AS r10,
+    toTypeName(r1), toTypeName(r3), toTypeName(r5), toTypeName(r9), toTypeName(r10)
+SETTINGS fuse_tensor_functions = {{ fuse }};
+{% endfor %}
+{% set queries = [
+    ("L2Distance(a + b, b * 2)", "fused"),
+    ("cosineDistance(s * 2, s)", "separate"),
+    ("arraySum(r -> L2Norm(r), m * 2) + L2Norm(s)", "fused"),
+    ("L2SquaredDistance(a - b, b)", "fused"),
+    ("L2Norm(a * b)", "fused"),
+    ("L2SquaredNorm(d - e)", "fused"),
+    ("cosineDistance(a + b, einsum('jk,j->k', m, [1., 2., 3.]::FixedArray(3, Float32)))", "fused"),
+    ("cosineDistance(d - e, e)", "fused"),
+    ("softmax(L2Normalize(a + b)::FixedArray(512, Float32))", "fused"),
+    ("arraySum(L2Normalize(d))", "fused"),
+    ("a * L2Norm(b)", "fused"),
+    ("arrayMap(r -> L2Distance(r, b), m * 2)", "fused"),
+    ("arrayMap(r -> cosineDistance(r, r * b), m * 2)", "fused"),
+    ("arraySum(r -> arraySum(L2Normalize(r)), m * 2)", "fused"),
+    ("L2Distance(arraySlice(a + b, 2, 300), arraySlice(b, -300))", "fused"),
+    ("softmax(arraySlice(d * e, 1, 30))", "fused"),
+    ("arraySum(r -> arraySum(arraySlice(r, 2)), arraySlice(m * 2, -2))", "fused"),
+    ("L2Distance(a, b)", "separate"),
+    ("L2Distance(a + b, d)", "separate"),
+    ("L2Distance(arrayMap(x -> x * 2, v), v)", "separate"),
+    ("arraySum(arraySlice(a + b, i % 3 + 1))", "separate"),
+    ("arraySum(arraySlice(a, 513))", "separate"),
+    ("arraySum(arraySlice(a, 1, NULL))", "separate"),
+] -%}
+SELECT 'Number of additional functions without and with a graph';
+{% for query, kind in queries -%}
+SELECT ignore({{ query }}) FROM tensors FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = 0, log_comment = 'distance_{{ "%02d" | format(loop.index) }}_0';
+SELECT ignore({{ query }}) FROM tensors FORMAT Null SETTINGS max_threads = 1, compile_expressions = 0, fuse_tensor_functions = 1, log_comment = 'distance_{{ "%02d" | format(loop.index) }}_1';
+{% endfor -%}
+SYSTEM FLUSH LOGS query_log;
+SELECT number, if(functions[1] = functions[2], 'separate', 'fused') = expected
+FROM
+(
+    SELECT toUInt8(splitByChar('_', log_comment)[2]) AS number, arrayMap(x -> x.2, arraySort(groupArray((log_comment, ProfileEvents['FunctionExecute'])))) AS functions,
+        [{% for query, kind in queries %}'{{ kind }}'{{ ", " if not loop.last }}{% endfor %}][number] AS expected
+    FROM system.query_log
+    WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'distance_%'
+    GROUP BY number
+)
+ORDER BY number;
+
+SELECT 'The same results with and without a graph, except for rounding';
+{% for query, kind in queries -%}
+SELECT arrayMax(arrayMap((x, y) -> abs(x - y) / greatest(1, abs(y)), numbers[1], numbers[2])) < 1e-5, length(numbers[1]) = length(numbers[2]) FROM (SELECT [
+    (SELECT groupArrayArray(arrayFlatten([result])::Array(Float64)) FROM (SELECT {{ query }} AS result FROM tensors ORDER BY i) SETTINGS fuse_tensor_functions = 1),
+    (SELECT groupArrayArray(arrayFlatten([result])::Array(Float64)) FROM (SELECT {{ query }} AS result FROM tensors ORDER BY i) SETTINGS fuse_tensor_functions = 0)] AS numbers);
+{% endfor %}
+SELECT 'Slices with all offsets and lengths';
+{% for offset in [-6, -5, -4, -2, -1, 1, 2, 4, 5] -%}
+SELECT {{ offset }}{% for length in ["", ", 1", ", 3", ", 9", ", -1", ", -3", ", -4", ", 0"] -%}
+, (arraySum(arraySlice(a * 2, {{ offset }}{{ length }})) AS x{{ loop.index }}) = arraySum(arraySlice([2, 4, 8, 16]::Array(Float32), {{ offset }}{{ length }})) ? toString(x{{ loop.index }}) : 'wrong'
+{%- endfor %} FROM (SELECT materialize([1, 2, 4, 8]::FixedArray(4, Float32)) AS a);
+{% endfor %}
+SELECT 'Vectors of zeros, and different sizes';
+{% for fuse in [1, 0] -%}
+SELECT cosineDistance(z * 2, z), arrayAll(x -> isNaN(x), L2Normalize(z * 2)), L2Norm(z * 2) FROM (SELECT a * 0 AS z FROM tensors LIMIT 1) SETTINGS fuse_tensor_functions = {{ fuse }};
+{% endfor -%}
+SELECT L2Distance(a + b, [1]::FixedArray(1, Float32)) FROM tensors FORMAT Null; -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+SELECT cosineDistance(arraySlice(a + b, 2), b) FROM tensors FORMAT Null; -- { serverError SIZES_OF_ARRAYS_DONT_MATCH }
+
+SELECT 'In a loop, where one iteration can compute several steps';
+{% for fuse in [0, 1] -%}
+SELECT arrayMap(x -> round(x, 3), result.1), arrayMap(k -> arrayMap(x -> round(x, 3), k), result.2) FROM
+(
+    WITH arrayMap(t -> arrayMap(x -> sin(t * t + x * 3), range(4)), range(6))::FixedArray(6, 4, Float32) AS emb
+    SELECT arrayFold(
+        (state, n) -> (
+            softmax((arrayMap(x -> toFloat32(x * L2Norm(arraySlice(emb[n], 2, 2)) + cosineDistance(emb[n], w)), emb[n]))::FixedArray(4, Float32)),
+            arrayPushBack(state.2, L2Normalize(emb[n])::FixedArray(4, Float32))::Array(FixedArray(4, Float32))),
+        [1, 2, 6, 4, 3]::Array(UInt32), (s, []::Array(FixedArray(4, Float32)))) AS result
+    FROM (SELECT s, [1, 2, 3, 4]::FixedArray(4, Float32) AS w FROM tensors ORDER BY i LIMIT 1)
+)
+SETTINGS compile_expressions = 0, fuse_tensor_functions = {{ fuse }}, log_comment = 'loop_{{ fuse }}';
+{% endfor -%}
+SYSTEM FLUSH LOGS query_log;
+SELECT 'one function instead of the lambda function for every element', maxIf(ProfileEvents['FunctionExecute'], log_comment = 'loop_1') + 10 < maxIf(ProfileEvents['FunctionExecute'], log_comment = 'loop_0')
+FROM system.query_log WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'loop\\_%';
+
+DROP TABLE tensors;
