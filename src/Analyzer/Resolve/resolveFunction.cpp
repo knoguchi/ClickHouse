@@ -70,6 +70,7 @@
 #include <Functions/UserDefined/UserDefinedExecutableFunctionFactory.h>
 #include <Functions/UserDefined/UserDefinedSQLFunctionFactory.h>
 #include <Functions/UserDefined/UserDefinedWebAssembly.h>
+#include <Interpreters/ExplainedTensorFunctions.h>
 
 #include <Parsers/ASTCreateSQLFunctionQuery.h>
 #include <Parsers/ASTFunction.h>
@@ -2366,8 +2367,14 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
                     && !UserDefinedExecutableFunctionFactory::has(name, scope.context);
             };
 
+#if USE_TENSOR_ENGINE
+            const bool is_only_described = scope.context->getExplainedSubqueries() && callsTensorEngine(*new_exists_argument);
+#else
+            const bool is_only_described = false;
+#endif
+
             /// Under a local outer `LIMIT 0` the IN set is never built, while the scalar subquery would run during analysis.
-            if (only_analyze || !scope.context->getSettingsRef()[Setting::execute_exists_as_scalar_subquery]
+            if (only_analyze || is_only_described || !scope.context->getSettingsRef()[Setting::execute_exists_as_scalar_subquery]
                 || isExistsResultDiscardedByLimitZero(scope, function_node_ptr.get(), is_builtin_function))
             {
                 /// Rewrite EXISTS (subquery) into 1 IN (SELECT 1 FROM (subquery) LIMIT 1).
@@ -3865,6 +3872,11 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
         }
         else
             function_base = function->build(argument_columns);
+
+#if USE_TENSOR_ENGINE
+        if (scope.context->getExplainedSubqueries())
+            function_base = describeOnly(std::move(function_base), argument_columns);
+#endif
 
         bool allow_constant_folding = true;
 

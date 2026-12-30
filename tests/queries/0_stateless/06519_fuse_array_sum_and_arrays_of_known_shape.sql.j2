@@ -42,7 +42,7 @@ SETTINGS fuse_tensor_functions = {{ fuse }};
     ("arrayMap(x -> x / arraySum(a), a + b)", "fused"),
     ("arraySum(r -> arraySum(r), m * 2)", "fused"),
     ("arraySum(r -> arraySum(x -> x * x, r * b), m * 2)", "fused"),
-    ("arraySum(r -> r[1], m * 2)", "separate"),
+    ("arraySum(r -> r[1], m * 2)", "fused"),
     ("(a + b) - b", "separate"),
     ("arrayMap(x -> toFloat64(x) * 2, a + b)", "separate"),
     ("arraySum(arrayMap(x -> x * 2, v))", "separate"),

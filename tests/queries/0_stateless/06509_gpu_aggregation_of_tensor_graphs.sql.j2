@@ -26,7 +26,7 @@ FROM numbers(100000);
     ("columns", "sum(arrayMap((y, z) -> y * z + x, v + b, v * x)[2])", 1),
     ("matrix", "sum(softmax(einsum('ik,kj->ij', m, w) * 0.5)[2][3]), sum(einsum('ik,k->i', m, v)[1])", 1),
     ("float64", "sum(softmax(d * 2)[1])", 0),
-    ("element", "sum(softmax(v * v[1])[1])", 0),
+    ("element", "sum(softmax(v * v[1])[1])", 1),
 ] -%}
 {% for name, query, is_on_gpu in queries -%}
 {% for is_gpu in [1, 0] -%}

@@ -33,6 +33,9 @@ ExpressionActionsSettings::ExpressionActionsSettings(const Settings & from, Comp
 ExpressionActionsSettings::ExpressionActionsSettings(ContextPtr from, CompileExpressions compile_expressions_)
     : ExpressionActionsSettings(from->getSettingsRef(), compile_expressions_)
 {
+    /// The header of a block can need the execution of a lambda function, but `EXPLAIN` does not run Tensor Engine.
+    if (from->getExplainedSubqueries())
+        fuse_tensor_functions = false;
 }
 
 }

@@ -33,7 +33,7 @@ SELECT 'Folds that are computed as one graph';
     ("arrayFold((h, x) -> arrayFold((g, i) -> softmax(einsum('k,kj->j', g, x)), [1, 2], h), ws, a)", "fused"),
     ("arrayFold((h, i) -> h * 0.5, range(3), d)", "fused"),
     ("arrayFold((h, i) -> softmax(h), range(i % 3), a)", "separate"),
-    ("arrayFold((h, i) -> h * h[1], [1, 2], a)", "separate"),
+    ("arrayFold((h, i) -> h * h[1], [1, 2], a)", "fused"),
     ("arrayFold((h, i) -> a, [1, 2], a)", "separate"),
 ] -%}
 {% for query, kind in queries -%}

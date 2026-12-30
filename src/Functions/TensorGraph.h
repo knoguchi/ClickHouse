@@ -69,15 +69,15 @@ struct TensorLoopExpression
         Contains,
         /// `Int8` converted to the type of the elements.
         Dequantize,
-        /// A part of the first operand along the axis `number`: `shape` is the first position and the size.
-        Slice,
-        /// The first operand with one more dimension of the size 1 at the end.
-        AddDimension,
+        /// The elements of the operands in another order or shape. `with_steps` is the same expression for operands with one more dimension
+        /// at the front, except for lists of positions. `number` is the number of dimensions of the result, without that one.
+        Rearrangement,
     };
 
     Kind kind;
     Int64 number = 0;
     VectorWithMemoryTracking<UInt64> shape = {};
+    String with_steps = {};
 };
 
 /// An operation in a graph of Tensor Engine.
@@ -208,6 +208,9 @@ public:
     const TensorLayoutPtr & getResultLayout() const;
 
     size_t getNumberOfOperations() const;
+
+    /// See `describeTensorOperators`.
+    String getOperators() const;
 
     /// Whether it gives the same results for the same arguments.
     bool isEqualTo(const TensorGraphOnGPU & other) const;

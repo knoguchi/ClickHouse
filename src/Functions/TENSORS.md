@@ -30,9 +30,9 @@ data type, the subscripts and `einsum`.
 
 ## What is a graph today
 
-- **Nested functions** (`fuseTensorFunctions.cpp`): `einsum`, `matmul`, `softmax`, `arrayMap`, `arraySum`, `arraySlice` with
-  constant numbers, `L2Norm`, `L2SquaredNorm`, `L2Normalize`, `L2Distance`, `L2SquaredDistance`, `cosineDistance`, `exp`, `sqrt`, `negate`
-  and `+ - * /` of tensors become one function. `arrayFold` over constant arrays is unrolled into it.
+- **Nested functions** (`fuseTensorFunctions.cpp`): `einsum`, `matmul`, `softmax`, `arrayMap`, `exp`, `sqrt`, `negate`, `+ - * /` and the
+  functions of arrays that are marked as done [below](#translated-to-the-operators-that-te-has) become one function. `arrayFold` over
+  constant arrays is unrolled into it. Positions, lengths and numbers of repetitions must be constant.
 - **Loops** (`TensorLoop.cpp`): `arrayFold` with a tuple as the accumulator. The states, for example a KV cache, stay on the GPU from step
   to step. `TensorLoopBatches.cpp` computes several steps at once, for example all tokens of a prompt.
 - **Between `WHERE` and `GROUP BY`** (`GPUTensorStep.cpp`): graphs of `Float32` tensors are computed without a copy to the host.
@@ -49,6 +49,9 @@ A loop also accepts these functions, only in the given forms:
 | `arrayTopK` | Positions of the largest elements: `arrayTopK((i, x) -> x, k, range(1, n + 1), tensor)` |
 | `indexOf`, `arrayMax` | Position of the largest element: `indexOf(x, arrayMax(x))` |
 | `arrayMap` | Rows at positions: `arrayMap(i -> tensor[i], positions)` |
+| `arrayMaxIndex`, `arrayMinIndex` | Position of the largest or smallest element |
+
+The other functions of the graphs outside of loops can also be used, for tensors of known shapes.
 
 ## Coverage of the RFC
 
@@ -77,9 +80,10 @@ it derives from those of the inputs, and not by the types. For example, `a - b` 
 `arraySum(x -> x * x, a - b)` is still one graph.
 
 - The types that the functions of arrays return do not change. The result of a graph is converted to the type of the function.
-- A constant `Array` has a known shape.
+- A constant `Array` has a known shape. Its elements can be any numbers, and are converted to the type of the graph.
 - If something outside of the graph uses an `Array(Float64)` that a graph would compute in `Float32`, it is computed as usual, so that it
-  does not lose digits.
+  does not lose digits. For the same reason, a `FixedArray(N, Float64)`, for example, the result of `arrayMap(r -> arraySum(r), m)` with
+  a `FixedArray` of `Float32`, is not an input of a graph of `Float32`.
 - Loops go by the types, where the size of an `Array` is not known.
 
 Not done: a column of `Array` as an input, with a check at run time that all rows have the same sizes. `einsum` alone does this.
@@ -92,18 +96,24 @@ The build has 124 functions in the category `Arrays`, without aliases. The lists
 
 These need no change in TE.
 
-| Functions | Operators |
-| --- | --- |
-| `arraySum` (done), `arrayAvg`, `arrayDotProduct` | `reduce_sum`, `matmul` |
-| `arrayMaxIndex`, `arrayMinIndex`, `arrayTopK`, `arrayBottomK` | `top_k_indices`, `top_k_values` |
-| `arraySlice` (done), `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayRotateLeft`, `arrayRotateRight` | `slice`, `concat` |
-| `arrayReverse`, `reverse`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations`, `arrayElement` | `gather` |
-| `arrayTranspose`, `arrayFlatten` | `transpose`, `reshape` |
-| `arrayDifference` | `slice`, `add`, `mul` |
-| `length`, `empty`, `notEmpty`, `arrayFlattenedLength`, `arrayEnumerate`, `range`, `arrayWithConstant`, `replicate` | Constants, if the arguments are |
-| `L2Norm`, `L2SquaredNorm`, `L2Distance`, `L2SquaredDistance`, `L2Normalize`, `cosineDistance` (all done) | `reduce_sum`, `mul`, `sqrt`, `reciprocal` |
-| `arrayZip`, `arrayZipUnaligned` | None: several tensors in ClickHouse |
-| `arrayReduce`, `arrayReduceInRanges` | Those of the aggregate function, if it has any |
+| Functions | Operators | State |
+| --- | --- | --- |
+| `arraySum`, `arrayAvg`, `arrayDotProduct` | `reduce_sum`, `mul` | Done |
+| `L2Norm`, `L2SquaredNorm`, `L2Distance`, `L2SquaredDistance`, `L2Normalize`, `cosineDistance` | `reduce_sum`, `mul`, `sqrt`, `reciprocal` | Done |
+| `arrayDifference` | `slice`, `add`, `mul`, `concat` | Done |
+| `arraySlice`, `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayRotateLeft`, `arrayRotateRight`, `arrayElement` | `slice`, `concat` | Done |
+| `arrayReverse`, `reverse`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations` | `gather` | Done, up to 65536 positions |
+| `arrayTranspose`, `arrayFlatten` | `transpose`, `reshape` | Done |
+| `arrayTopK`, `arrayBottomK` | `top_k_values` | Done without a lambda. With one, only in loops |
+| `arrayMaxIndex`, `arrayMinIndex` | `top_k_indices` | Only in loops: the result of a graph outside of them is always a tensor of floats |
+| `arrayWithConstant`, `replicate`, `arrayEnumerate` | Constants | Done |
+| `length`, `arrayFlattenedLength` | Constants | Done in lambda functions |
+| `empty`, `notEmpty`, `range` | Constants | Not done |
+| `arrayZip`, `arrayZipUnaligned` | None: several tensors in ClickHouse | Not done |
+| `arrayReduce`, `arrayReduceInRanges` | Those of the aggregate function, if it has any | Not done |
+
+These are computed as usual: an empty result, the position 0 or one outside of the array, a position or length that is not constant, the
+padding of nested arrays without a given element, and `arrayDifference` of one element.
 
 ### New operators in TE
 
@@ -139,9 +149,41 @@ They are at the end of a pipeline, or the size of the result depends on the data
 
 1. ClickHouse: derive shapes in the fusion instead of looking at the types, and `arraySum`. Done.
 2. ClickHouse: the `L2` distances and `cosineDistance`, `arraySlice`. Done.
-3. ClickHouse: the rest of the first table.
+3. ClickHouse: the rest of the first table. Done, except for the functions that it lists as not done.
 4. TE: comparison and selection, which most of the functions in the second table need. ClickHouse then translates them.
 5. TE: `reduce_max` and `reduce_min`, cumulative operators, sort, random numbers, `reduce_prod`, `abs`.
+6. TE: execution plans, see [EXPLAIN](#explain).
+
+## EXPLAIN
+
+`EXPLAIN` shows every node that calls TE, and the operators of its graph in the order in which they are computed. They are taken from the text
+of the graph that TE gets (`TensorOperators.h`).
+
+```sql
+EXPLAIN SELECT L2Norm(arraySlice(a * 2, 1, 256)) FROM tensors
+```
+
+```text
+Expression ((Project names + (Projection + Change column names to column identifiers)))
+│  Tensor Engine: L2Norm(arraySlice(multiply(a, 2_UInt8), 1_UInt8, 256_UInt16))
+│    mul → slice → mul → reshape → reduce_sum → reshape → sqrt
+└──ReadFromMergeTree (tensors)
+```
+
+Repeated operators are written once, as `(matmul → add) × 40`, and those of a loop are in `loop(...)`.
+
+`EXPLAIN` does not run TE (`ExplainedTensorFunctions.h`). ClickHouse computes constant expressions and scalar subqueries while it analyzes a
+query, also for `EXPLAIN`, so with tensors it would be a long computation. Instead, for `EXPLAIN` such functions stay in the plan, and a scalar
+subquery with them is described after the main plan. Its value is not known then, so the plan has a default value in its place, and
+the index is not used for a set or a constant that TE would compute. Subqueries without such functions, for example, those that read weights,
+are executed as before. `EXPLAIN ANALYZE` runs everything.
+
+The operators are those that ClickHouse asks for. TE decides how they are computed, and does not tell it before it runs: `te_model_resolve`
+gives only types and shapes, and `te_model_check_on_device` only whether the GPU supports the whole graph. So TE needs a function that returns
+the plan of a graph for given shapes and a number of rows, without running it: the operators after its optimizations, the device of each one,
+the transfers, the memory, and later the node of a cluster. `EXPLAIN` would show it in the node that calls TE.
+
+The profile event `TensorEngineCalls` is the number of calls of TE.
 
 ## Measurements
 
@@ -169,4 +211,4 @@ A graph without products of matrices is computed in batches of rows that fit in 
 
 ## Tests
 
-`06502` to `06522` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520` and `06522` need a GPU.
+`06502` to `06525` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522` and `06524` need a GPU.

@@ -27,6 +27,7 @@
 #include <Functions/FunctionFactory.h>
 #include <Access/EnabledQuota.h>
 #include <Interpreters/Context.h>
+#include <Interpreters/ExplainedTensorFunctions.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/TensorScalar.h>
@@ -141,6 +142,13 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
         /// of EXISTS. Keep resolving the clone for its type, but prevent the early fold.
         early_short_circuit_type_inference_failed = true;
     }
+
+#if USE_TENSOR_ENGINE
+    const bool is_only_described
+        = !only_analyze_subquery && !execute_for_exists && context->getExplainedSubqueries() && callsTensorEngine(*node);
+#else
+    const bool is_only_described = false;
+#endif
 
     Block scalar_block;
 
@@ -290,7 +298,7 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
             }
         };
 
-        if (only_analyze_subquery)
+        if (only_analyze_subquery || is_only_described)
         {
             /// If query is only analyzed, then constants are not correct.
             scalar_block = *interpreter->getSampleBlock();
@@ -311,6 +319,15 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
             }
 
             wrap_with_nullable_or_tuple(scalar_block);
+
+#if USE_TENSOR_ENGINE
+            if (is_only_described)
+            {
+                auto plan_context = interpreter->getContext();
+                context->getExplainedSubqueries()->add(
+                    {.hash = str_hash, .name = node->getAlias(), .plan = std::move(*interpreter).extractQueryPlan(), .context = std::move(plan_context)});
+            }
+#endif
         }
         else
         {

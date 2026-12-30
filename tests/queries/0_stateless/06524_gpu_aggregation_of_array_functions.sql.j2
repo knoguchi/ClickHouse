@@ -1,0 +1,49 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+-- Functions of arrays between a filter and an aggregation are computed without leaving the GPU.
+-- Every query runs on the GPU and then on the CPU, with the same rounded results in the reference.
+
+SET allow_experimental_fixed_array_type = 1;
+SET max_bytes_ratio_before_external_group_by = 0;
+SET log_queries = 1;
+-- The GPU does not take a read distributed across replicas.
+SET enable_parallel_replicas = 0, automatic_parallel_replicas_mode = 0;
+
+DROP TABLE IF EXISTS gpu_tensors;
+CREATE TABLE gpu_tensors (id UInt64, k UInt8, flag UInt8, x Float32, v FixedArray(3, Float32), m FixedArray(2, 3, Float32), d FixedArray(3, Float64)) ENGINE = MergeTree ORDER BY id
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, ratio_of_defaults_for_sparse_serialization = 1;
+INSERT INTO gpu_tensors SELECT
+    number, number % 3, number % 10, (number % 11) / 11, [number % 7 / 7, 1, number % 5 / 5], [[number % 3, 1, 0], [number % 4, number % 2, 1]], [number % 7, 1, number % 5]
+FROM numbers(100000);
+
+{% set queries = [
+    ("reductions", "sum(arrayAvg(v * 2)), sum(arrayDotProduct(v + b, b)), sum(arraySum(arrayDifference(v * v)))", 1),
+    ("elements", "sum((v * b)[2]), sum(arraySum(m[2] + v)), sum(arraySum(arrayTopK(2, v * b)))", 1),
+    ("orders", "sum(arrayDotProduct(arrayReverse(v), b)), sum(L2Distance(arrayRotateLeft(v, 1), arrayShiftRight(b, 1))), sum(arraySum(arrayTranspose(m)[1]))", 1),
+    ("sizes", "sum(L2Norm(arrayConcat(v, b, [1, 2]))), sum(L2Norm(arrayPushBack(arrayPopFront(v), 3))), sum(L2Norm(arrayResize(v * 2, 5, 1)))", 1),
+    ("float64", "sum(arrayAvg(d))", 0),
+] -%}
+{% for name, query, is_on_gpu in queries -%}
+{% for is_gpu in [1, 0] -%}
+SELECT '{{ name }}, {{ "GPU" if is_gpu else "CPU" }}';
+WITH [0.5, -0.5, 1]::FixedArray(3, Float32) AS b
+SELECT k, count(), arrayMap(x -> round(x, 1), [{{ query }}]) FROM gpu_tensors WHERE flag < 3 GROUP BY k ORDER BY k
+SETTINGS allow_experimental_gpu_aggregation = {{ is_gpu }}{% if is_gpu %}, log_comment = '06524_gpu_array_{{ name }}'{% endif %};
+{% endfor -%}
+{% endfor -%}
+
+SYSTEM FLUSH LOGS query_log;
+
+SELECT 'aggregated on the GPU as expected, if there is one';
+SELECT
+    log_comment,
+    (ProfileEvents['GPUAggregationBatches'] > 0) = (log_comment != '06524_gpu_array_float64')
+        OR (SELECT value != '1' FROM system.build_options WHERE name = 'USE_GPU')
+FROM system.query_log
+WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE '06524\_gpu\_array\_%'
+    AND event_date >= yesterday()
+ORDER BY log_comment, event_time_microseconds DESC
+LIMIT 1 BY log_comment;
+
+DROP TABLE gpu_tensors;

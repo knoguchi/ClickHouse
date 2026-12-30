@@ -121,8 +121,8 @@ String describe(const GPUMatmul & product)
 String describe(const GPUTensorGraph & graph)
 {
     return fmt::format(
-        "graph of {} operations on {}, {} elements of it",
-        graph.graph->getNumberOfOperations(),
+        "{} on {}, {} elements of it",
+        graph.graph->getOperators(),
         fmt::join(graph.columns | std::views::transform(&NameAndTypePair::name), ", "),
         graph.elements.size());
 }

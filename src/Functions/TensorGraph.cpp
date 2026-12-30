@@ -16,6 +16,7 @@
 #include <Functions/FunctionHelpers.h>
 #include <Functions/IFunction.h>
 #include <Functions/IFunctionAdaptors.h>
+#include <Functions/TensorOperators.h>
 #include <Functions/TensorArgument.h>
 #include <Interpreters/CancellationBudget.h>
 #include <Interpreters/castColumn.h>
@@ -83,7 +84,7 @@ DataTypePtr getNumberType(TypeIndex element_type)
 
 /// Computes a graph of operations on tensors with fixed shapes in every row.
 /// An argument is a tensor, or a number, which is converted to the type of the elements and used for all of them.
-class FunctionTensorGraph final : public IFunction
+class FunctionTensorGraph final : public IFunction, public ITensorEngineFunction
 {
 public:
     FunctionTensorGraph(String name_, size_t num_arguments_, TensorOperations operations_, bool has_number_as_result_)
@@ -353,6 +354,12 @@ private:
     }
 
 public:
+    String getGraphText() const override
+    {
+        VectorWithMemoryTracking<TensorOperationInput> operation_inputs;
+        return formatGraph(TypeIndex::Float32, VectorWithMemoryTracking<Argument>(num_arguments), operation_inputs);
+    }
+
     static te_descriptor makeNumberDescriptor(TypeIndex element_type)
     {
         return {.dtype = TensorEngine::getDType(element_type), .rank = 0, .shape = nullptr};
@@ -375,10 +382,22 @@ private:
 };
 
 /// A graph for arguments and a result of other types, which are converted.
-class FunctionConvertedTensorGraph final : public IFunction
+class FunctionConvertedTensorGraph final : public IFunction, public ITensorEngineFunction
 {
 public:
-    FunctionConvertedTensorGraph(FunctionBasePtr graph_, DataTypePtr result_type_) : graph(std::move(graph_)), result_type(std::move(result_type_)) { }
+    FunctionConvertedTensorGraph(FunctionBasePtr graph_, const ColumnsWithTypeAndName & arguments, DataTypePtr result_type_)
+        : graph(std::move(graph_)), result_type(std::move(result_type_))
+    {
+        /// The constants are converted once, because the blocks of a query share a model only if they have the same constant columns.
+        for (size_t i = 0; i < arguments.size(); ++i)
+        {
+            const auto & type = graph->getArgumentTypes()[i];
+            const auto * constant = arguments[i].column ? typeid_cast<const ColumnConst *>(arguments[i].column.get()) : nullptr;
+            auto & converted = constants.emplace_back();
+            if (constant && !arguments[i].type->equals(*type))
+                converted = ColumnConst::create(castColumn({constant->getDataColumnPtr(), arguments[i].type, arguments[i].name}, type), 1);
+        }
+    }
 
     String getName() const override { return graph->getName(); }
     size_t getNumberOfArguments() const override { return graph->getArgumentTypes().size(); }
@@ -387,6 +406,12 @@ public:
     bool useDefaultImplementationForFixedArray() const override { return false; }
     bool isSuitableForShortCircuitArgumentsExecution(const DataTypesWithConstInfo & /*arguments*/) const override { return true; }
     DataTypePtr getReturnTypeImpl(const DataTypes & /*arguments*/) const override { return result_type; }
+
+    String getGraphText() const override
+    {
+        const auto & adaptor = assert_cast<const FunctionToFunctionBaseAdaptor &>(*graph);
+        return assert_cast<const FunctionTensorGraph &>(*adaptor.getFunction()).getGraphText();
+    }
 
     ColumnPtr executeImpl(const ColumnsWithTypeAndName & arguments, const DataTypePtr &, size_t input_rows_count) const override
     {
@@ -399,7 +424,10 @@ public:
             const auto & type = graph->getArgumentTypes()[i];
             if (tensors[i].type->equals(*type))
                 continue;
-            tensors[i].column = castColumn({tensors[i].column->convertToFullColumnIfReplicated(), tensors[i].type, tensors[i].name}, type);
+            if (constants[i])
+                tensors[i].column = constants[i]->cloneResized(input_rows_count);
+            else
+                tensors[i].column = castColumn({tensors[i].column->convertToFullColumnIfReplicated(), tensors[i].type, tensors[i].name}, type);
             tensors[i].type = type;
         }
         const auto & tensor_type = graph->getResultType();
@@ -410,6 +438,8 @@ public:
 private:
     const FunctionBasePtr graph;
     const DataTypePtr result_type;
+    /// For each argument, its value in the graph if it is a constant of another type.
+    Columns constants;
 };
 
 FunctionPtr createTensorFunction(String name, std::string_view operation, size_t num_arguments)
@@ -737,7 +767,7 @@ FunctionBasePtr createTensorGraphFunction(
             graph->getResultType()->getName(), tensor_result_type->getName());
     if (!is_converted)
         return graph;
-    return FunctionToOverloadResolverAdaptor(std::make_shared<FunctionConvertedTensorGraph>(std::move(graph), result_type)).build(arguments);
+    return FunctionToOverloadResolverAdaptor(std::make_shared<FunctionConvertedTensorGraph>(std::move(graph), arguments, result_type)).build(arguments);
 }
 
 struct TensorGraphOnGPU::Impl
@@ -872,6 +902,11 @@ void TensorGraphOnGPU::execute(const VectorWithMemoryTracking<const char *> & ar
 const TensorLayoutPtr & TensorGraphOnGPU::getResultLayout() const
 {
     return impl->result;
+}
+
+String TensorGraphOnGPU::getOperators() const
+{
+    return describeTensorOperators(impl->model.text);
 }
 
 size_t TensorGraphOnGPU::getNumberOfOperations() const

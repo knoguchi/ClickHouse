@@ -407,16 +407,12 @@ private:
             }
             case Kind::Dequantize:
                 return with_steps(operation.expression, values[0].rank);
-            case Kind::Slice:
-                return with_steps(
-                    fmt::format("(slice $0 {} {} {})", expression.number + 1, expression.shape[0], expression.shape[1]), values[0].rank);
-            case Kind::AddDimension:
-            {
-                String dimensions;
-                for (size_t i = 0; i <= values[0].rank; ++i)
-                    dimensions += fmt::format(" (size {})", i);
-                return with_steps(fmt::format("(reshape $0{} 1)", dimensions), values[0].rank + 1);
-            }
+            case Kind::Rearrangement:
+                /// A value that is the same for all steps would have to be repeated.
+                for (size_t i = 0; i < values.size(); ++i)
+                    if (has_steps && !values[i].has_steps && (isArgument(operands[i]) || getOperation(operands[i]).indices.empty()))
+                        return {};
+                return with_steps(expression.with_steps, expression.number);
             default:
                 return {};
         }

@@ -17,6 +17,7 @@ namespace CurrentMetrics
 
 namespace ProfileEvents
 {
+    extern const Event TensorEngineCalls;
     extern const Event TensorEnginePeakHostBytes;
     extern const Event TensorEnginePeakGPUBytes;
 }
@@ -48,6 +49,7 @@ void updateGPUWeightBytes()
 
 int32_t recordMemory(int32_t code)
 {
+    ProfileEvents::increment(ProfileEvents::TensorEngineCalls);
     const te_memory memory = te_last_call_memory();
     if (auto group = CurrentThread::getGroup())
     {

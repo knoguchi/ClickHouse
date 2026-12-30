@@ -18,6 +18,7 @@
 #include <Functions/TensorLoop.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/PreparedSets.h>
+#include <Interpreters/castColumn.h>
 #include <Interpreters/fuseTensorFunctions.h>
 #include <Common/Exception.h>
 #include <Common/MapWithMemoryTracking.h>
@@ -61,16 +62,41 @@ TypeIndex getElementType(const DataTypePtr & type)
     return shape ? shape->element_type : type->getTypeId();
 }
 
+/// The type of elements for constant arrays, which are converted to the type of the graph.
+constexpr TypeIndex any_element_type = TypeIndex::Nothing;
+
+/// An `Array`, also a multidimensional one, of numbers of any type.
+bool isArrayOfNumbers(const DataTypePtr & type)
+{
+    const IDataType * element_type = type.get();
+    while (true)
+    {
+        if (const auto * array = typeid_cast<const DataTypeArray *>(element_type))
+            element_type = array->getNestedType().get();
+        else if (const auto * fixed_array = typeid_cast<const DataTypeFixedArray *>(element_type))
+            element_type = fixed_array->getNestedType().get();
+        else
+            break;
+    }
+    return typeid_cast<const DataTypeArray *>(type.get()) && isNativeNumber(element_type->getPtr());
+}
+
 size_t getRank(const DataTypePtr & type)
 {
-    const auto shape = tryGetTensorShape(type);
-    return shape ? shape->sizes.size() : 0;
+    if (const auto shape = tryGetTensorShape(type))
+        return shape->sizes.size();
+    size_t rank = 0;
+    if (isArrayOfNumbers(type))
+        for (const auto * array = typeid_cast<const DataTypeArray *>(type.get()); array;
+             array = typeid_cast<const DataTypeArray *>(array->getNestedType().get()))
+            ++rank;
+    return rank;
 }
 
 bool hasUnknownSizes(const DataTypePtr & type)
 {
     const auto shape = tryGetTensorShape(type);
-    return shape && shape->hasUnknownSizes();
+    return shape ? shape->hasUnknownSizes() : isArrayOfNumbers(type);
 }
 
 using Sizes = VectorWithMemoryTracking<UInt64>;
@@ -172,6 +198,9 @@ std::optional<size_t> tryGetTupleElement(const Node & node)
 /// The norms and distances of `Array` are faster than a graph for shorter vectors, because Tensor Engine calls each operation for every row.
 constexpr size_t min_size_of_vectors_for_graph = 256;
 
+/// Lists of more combinations are left to the functions.
+constexpr size_t max_positions = 1 << 16;
+
 /// Longer loops are left to `arrayFold`.
 constexpr size_t max_operations_of_fold = 1000;
 
@@ -211,31 +240,38 @@ public:
         return function;
     }
 
-    /// `arrayMap`, or `arraySum` with a lambda function.
+    /// The functions that compute something of an array, or of the results of a lambda function.
+    static bool isReduction(std::string_view name) { return name == "arraySum" || name == "arrayAvg" || name == "arrayDifference"; }
+
+    /// `arrayMap`, or a reduction with a lambda function.
     static std::optional<TensorFunction> tryTranslateMap(const Node & node, const GetShape & get_shape)
     {
-        const bool is_sum = isFunction(&node, "arraySum");
+        const String & name = node.function_base->getName();
+        const bool is_reduction = isReduction(name);
         std::optional<TensorShape> first;
         VectorWithMemoryTracking<Sizes> arrays_sizes;
         for (size_t i = 1; i < node.children.size(); ++i)
         {
             const auto shape = get_shape(node.children[i]);
             /// Different sizes are an error, which the function reports.
-            if (!shape || shape->sizes.empty() || (first && (first->element_type != shape->element_type || first->sizes[0] != shape->sizes[0])))
+            if (!shape || shape->sizes.empty() || (first && first->sizes[0] != shape->sizes[0]))
                 return {};
             if (!first)
                 first = shape;
+            else if (!mergeElementType(first->element_type, shape->element_type))
+                return {};
             arrays_sizes.push_back(shape->sizes);
         }
         /// A `FixedArray` has the type of the elements in the graph.
-        if (!first || (isTensorType(node.result_type) && getElementType(node.result_type) != first->element_type))
+        if (!first || first->element_type == any_element_type
+            || (isTensorType(node.result_type) && getElementType(node.result_type) != first->element_type))
             return {};
         const auto lambda = tryGetLambda(node.children.at(0), nullptr);
         if (!lambda)
             return {};
 
         LambdaTranslator translator(first->element_type, &get_shape);
-        if (!is_sum && !translator.isIntermediateType(node.result_type))
+        if (!translator.isIntermediateType(node.result_type))
             return {};
         translator.addCapturedOperands(*lambda);
         Values arrays;
@@ -245,51 +281,137 @@ public:
             translator.function.operands.push_back(node.children[i]);
         }
         auto result = translator.translateLambda(*lambda, arrays, /*is_map=*/ true);
-        if (result && is_sum)
-            result = translator.addSum(*result);
+        if (result && is_reduction)
+            result = translator.addReduction(name, *result);
 
         /// Without operations, the function returns its argument. The result of the last operation is the result of the function.
         auto & function = translator.function;
         if (!result || function.operations.empty() || result->number + 1 != function.operands.size() + function.operations.size())
             return {};
-        function.shape = {.element_type = first->element_type, .sizes = is_sum ? Sizes{} : result->sizes};
+        function.shape = {.element_type = first->element_type, .sizes = result->sizes};
         return function;
+    }
+
+    /// Constant arrays have any type. False if the types are different.
+    static bool mergeElementType(TypeIndex & type, TypeIndex other)
+    {
+        if (type == any_element_type)
+            type = other;
+        return other == any_element_type || type == other;
     }
 
     static bool isDistance(std::string_view name)
     {
         return name == "L2Norm" || name == "L2SquaredNorm" || name == "L2Normalize" || name == "L2Distance" || name == "L2SquaredDistance"
-            || name == "cosineDistance";
+            || name == "cosineDistance" || name == "dotProduct" || name == "arrayDotProduct";
     }
 
-    /// A norm or a distance of vectors, or `arraySlice`.
-    static bool isTranslatedCall(std::string_view name) { return isDistance(name) || name == "arraySlice"; }
+    enum class ArgumentKind : uint8_t
+    {
+        /// A tensor or a number in the graph.
+        Value,
+        /// Only the shape of the array is used.
+        Shape,
+        /// A number that has to be constant, for example, a position, because the shape of the result depends on it.
+        Constant,
+    };
+
+    /// The kinds of the arguments of the functions that `addCall` translates. Empty for other functions.
+    static VectorWithMemoryTracking<ArgumentKind> getArgumentKinds(const Node & node)
+    {
+        using enum ArgumentKind;
+        using Kinds = VectorWithMemoryTracking<ArgumentKind>;
+        const String & name = node.function_base->getName();
+        const size_t num_arguments = node.children.size();
+        if (isDistance(name) || name == "arrayConcat")
+            return Kinds(num_arguments, Value);
+
+        static const UnorderedMapWithMemoryTracking<std::string_view, Kinds> functions
+        {
+            {"arrayAvg", {Value}},
+            {"arrayBottomK", {Constant, Value}},
+            {"arrayCombinations", {Value, Constant}},
+            {"arrayDifference", {Value}},
+            {"arrayElement", {Value, Constant}},
+            {"arrayEnumerate", {Shape}},
+            {"arrayFlatten", {Value}},
+            {"arrayFlattenedLength", {Shape}},
+            {"arrayPartialPermutations", {Value, Constant}},
+            {"arrayPermutations", {Value}},
+            {"arrayPopBack", {Value}},
+            {"arrayPopFront", {Value}},
+            {"arrayPushBack", {Value, Value}},
+            {"arrayPushFront", {Value, Value}},
+            {"arrayRemoveAt", {Value, Constant}},
+            {"arrayResize", {Value, Constant, Value}},
+            {"arrayReverse", {Value}},
+            {"arrayRotateLeft", {Value, Constant}},
+            {"arrayRotateRight", {Value, Constant}},
+            {"arrayShiftLeft", {Value, Constant, Value}},
+            {"arrayShiftRight", {Value, Constant, Value}},
+            {"arrayShingles", {Value, Constant}},
+            {"arraySlice", {Value, Constant, Constant}},
+            {"arrayTopK", {Constant, Value}},
+            {"arrayTranspose", {Value}},
+            {"arrayWithConstant", {Constant, Value}},
+            {"length", {Shape}},
+            {"replicate", {Value, Shape}},
+        };
+        static const UnorderedSetWithMemoryTracking<std::string_view> functions_with_optional_argument{
+            "arrayResize", "arrayShiftLeft", "arrayShiftRight", "arraySlice"};
+
+        const auto it = functions.find(name);
+        if (it == functions.end())
+            return {};
+        auto kinds = it->second;
+        if (kinds.size() == num_arguments + 1 && functions_with_optional_argument.contains(name))
+            kinds.pop_back();
+        /// For example, a lambda function, which these functions can also have.
+        return kinds.size() == num_arguments ? kinds : Kinds{};
+    }
+
+    static bool isTranslatedCall(const Node & node) { return !getArgumentKinds(node).empty(); }
 
     static std::optional<TensorFunction> tryTranslateCall(const Node & node, const GetShape & get_shape)
     {
-        const bool is_distance = isDistance(node.function_base->getName());
-        VectorWithMemoryTracking<TensorShape> shapes;
-        for (size_t i = 0; i < (is_distance ? node.children.size() : 1); ++i)
-        {
-            auto shape = get_shape(node.children[i]);
-            if (!shape || shape->sizes.empty() || (!shapes.empty() && shapes[0].element_type != shape->element_type))
-                return {};
-            shapes.push_back(std::move(*shape));
-        }
-
-        LambdaTranslator translator(shapes.at(0).element_type, &get_shape);
-        auto & function = translator.function;
-        Values operands;
-        for (size_t i = 0; i < shapes.size(); ++i)
-        {
-            operands.push_back({.number = i, .is_mapped = false, .sizes = shapes[i].sizes});
-            function.operands.push_back(node.children[i]);
-        }
-        const auto result = translator.addCall(node, operands, {});
-        if (!result)
+        /// The number would be the only result of the graph, or an operand that is faster to compute without it.
+        const String & name = node.function_base->getName();
+        if (name == "length" || name == "arrayFlattenedLength")
             return {};
-        function.shape = {.element_type = shapes[0].element_type, .sizes = result->sizes};
-        return function;
+
+        const auto kinds = getArgumentKinds(node);
+        TypeIndex element_type = any_element_type;
+        TensorFunction function;
+        Values arguments;
+        for (size_t i = 0; i < kinds.size(); ++i)
+        {
+            auto & argument = arguments.emplace_back();
+            if (kinds[i] == ArgumentKind::Constant)
+                continue;
+            auto shape = get_shape(node.children[i]);
+            if (!shape || (!shape->sizes.empty() && !mergeElementType(element_type, shape->element_type)))
+                return {};
+            argument.sizes = std::move(shape->sizes);
+            if (kinds[i] == ArgumentKind::Value)
+            {
+                argument.number = function.operands.size();
+                function.operands.push_back(node.children[i]);
+            }
+        }
+        /// For example, `arrayWithConstant`.
+        if (element_type == any_element_type)
+            element_type = getElementType(node.result_type);
+        if (!TensorLayout::isSupportedElementType(element_type))
+            return {};
+
+        LambdaTranslator translator(element_type, &get_shape);
+        translator.function = std::move(function);
+        const auto result = translator.addCall(node, arguments, {});
+        auto & translated = translator.function;
+        if (!result || translated.operations.empty() || result->number + 1 != translated.operands.size() + translated.operations.size())
+            return {};
+        translated.shape = {.element_type = element_type, .sizes = result->sizes};
+        return translated;
     }
 
     /** `arrayFold` with a tuple as the accumulator. Its elements are the states: `UInt32`, tensors, and arrays that only grow: every step
@@ -414,9 +536,9 @@ private:
 
     struct Value
     {
-        size_t number;
+        size_t number = 0;
         /// Whether it depends on the arguments of the lambda function, so it has the additional dimensions.
-        bool is_mapped;
+        bool is_mapped = false;
         /// If it is set, the value is this state of the loop with the value `appended` after it.
         std::optional<size_t> grown_state = std::nullopt;
         size_t appended = 0;
@@ -506,7 +628,8 @@ private:
             std::optional<Sizes> sizes;
             if (get_shape)
             {
-                if (const auto shape = (*get_shape)(captured); shape && (shape->sizes.empty() || shape->element_type == element_type))
+                if (const auto shape = (*get_shape)(captured);
+                    shape && (shape->sizes.empty() || shape->element_type == element_type || shape->element_type == any_element_type))
                     sizes = shape->sizes;
             }
             else if (isSupportedType(captured->result_type) || (isInt8Tensor(captured->result_type) && captured->column))
@@ -534,6 +657,14 @@ private:
     {
         const auto shape = tryGetTensorShape(type);
         return shape ? shape->element_type == element_type || shape->element_type == TypeIndex::Float64 : isNativeNumber(type);
+    }
+
+    /// A value of a type that the graph can compute, or an array of other numbers that is constant or follows from a shape.
+    bool isTranslatable(const Node * node, const Scope & scope) const
+    {
+        node = node->getWithoutAlias();
+        return isIntermediateType(node->result_type)
+            || (!loop && isArrayOfNumbers(node->result_type) && (isFunction(node, "arrayEnumerate") || tryGetConstant(node, &scope)));
     }
 
     /// A constant matrix, which multiplies `Float32`.
@@ -581,6 +712,15 @@ private:
     std::optional<Value> addConstantImpl(const ColumnPtr & column, size_t index, const DataTypePtr & type)
     {
         const bool is_int8 = isInt8Tensor(type);
+        if (!loop && isArrayOfNumbers(type))
+        {
+            const ColumnPtr array = column->cut(index, 1);
+            const auto sizes = tryGetSizesOfConstant(*array);
+            if (!sizes)
+                return {};
+            const auto tensor_type = makeTensorType({.element_type = element_type, .sizes = *sizes});
+            return isTensorType(tensor_type) ? addConstantImpl(castColumn({array, type, ""}, tensor_type), 0, tensor_type) : std::nullopt;
+        }
         if (!is_int8 && (!isSupportedType(type) || hasUnknownSizes(type)))
             return {};
         if (is_int8 || isTensorType(type))
@@ -725,6 +865,12 @@ private:
             }
             if (!isIntermediateType(captured->result_type) && !isInt8Tensor(captured->result_type))
             {
+                if (lambda.scope && isTranslatable(captured, *lambda.scope))
+                {
+                    if (const auto value = translate(captured, *lambda.scope))
+                        scope.inputs.emplace(captured_names.at(i), *value);
+                    continue;
+                }
                 if ((isNumbers(captured->result_type) || (loop && isArrayOfUInt32(captured->result_type))) && lambda.scope)
                 {
                     if (const auto value = translateNumbers(captured, *lambda.scope))
@@ -983,6 +1129,21 @@ private:
                 return {};
             auto result = *number;
             result.offset += static_cast<UInt32>(name == "plus" ? *addend : -*addend);
+            return result;
+        }
+        /// The same for the first smallest element.
+        if (name == "arrayMaxIndex" || name == "arrayMinIndex")
+        {
+            const auto * array = node->children.at(0);
+            if (node->children.size() != 1 || getRank(array->result_type) != 1 || !isSupportedType(array->result_type))
+                return {};
+            auto value = translate(array, scope);
+            if (!value || value->is_mapped || value->grown_state)
+                return {};
+            if (name == "arrayMinIndex")
+                value = addElementwise("neg", {*value});
+            auto result = addExpression("(top_k_indices $0 1)", {value->number}, {.kind = LoopKind::LargestPosition});
+            result.offset = 1;
             return result;
         }
         /// The position of the first largest element, from 1.
@@ -1340,18 +1501,17 @@ private:
             return translateNestedArrayMap(node, scope);
         if (name == "arrayFold")
             return translateNestedArrayFold(node, scope);
-        if (name == "arraySum")
-            return translateSum(node, scope);
-        if (isTranslatedCall(name))
-            return translateCall(node, scope);
+        if (isReduction(name))
+            return translateReduction(node, scope);
         if (name == "einsum" || name == "matmul")
             return translateProduct(node, scope);
         if (loop)
         {
             if (name == "tupleElement" || name == "getSubcolumn")
                 return isSupportedType(node.result_type) ? tryGetState(&node, scope) : std::nullopt;
-            if (name == "arrayConcat" || name == "arrayPushBack")
-                return isSupportedType(node.result_type) ? translateAppend(node, scope, /*has_numbers=*/ false) : std::nullopt;
+            if ((name == "arrayConcat" || name == "arrayPushBack") && isSupportedType(node.result_type))
+                if (const auto value = translateAppend(node, scope, /*has_numbers=*/ false))
+                    return value;
             if (name == "arrayElement")
             {
                 if (const auto named = translateNamedValues(node, scope))
@@ -1359,9 +1519,12 @@ private:
                     const auto value = isSupportedType(named->result->result_type) ? translate(named->result, named->scope) : std::nullopt;
                     return value && !value->is_mapped ? value : std::nullopt;
                 }
-                return translateRow(node, scope);
+                if (const auto value = translateRow(node, scope))
+                    return value;
             }
         }
+        if (isTranslatedCall(node))
+            return translateCall(node, scope);
 
         /// All intermediate values have the type of the elements, so a cast to it does nothing.
         /// Arithmetic with integers is not translated, because it has a different overflow.
@@ -1391,7 +1554,7 @@ private:
         for (size_t i = 0; i < num_operands; ++i)
         {
             const auto & type = node.children[i]->result_type;
-            if (!isIntermediateType(type))
+            if (!isTranslatable(node.children[i], scope))
                 return {};
             const auto operand = translate(node.children[i], scope);
             if (!operand || (operand->is_mapped && getRank(type) != getRank(node.result_type)))
@@ -1441,6 +1604,11 @@ private:
         return result;
     }
 
+    Value addScalar(Float64 number)
+    {
+        return addOperation({.name = "scalar", .einsum = nullptr, .operands = {}, .number = number}, /*is_mapped=*/ false);
+    }
+
     /// `name` is one of the elementwise operations. The operands are broadcast.
     Value addElementwise(std::string_view name, const Values & operands)
     {
@@ -1466,6 +1634,8 @@ private:
             return {};
 
         const auto dot_product = [&](const Value & x, const Value & y) { return addSum(addElementwise("mul", {x, y})); };
+        if (name == "dotProduct" || name == "arrayDotProduct")
+            return dot_product(vectors.at(0), vectors.at(1));
         if (name == "cosineDistance")
         {
             const auto product = dot_product(vectors.at(0), vectors.at(1));
@@ -1474,10 +1644,7 @@ private:
             if (!product || !lhs || !rhs)
                 return {};
             const auto similarity = addElementwise("div", {*product, addElementwise("sqrt", {addElementwise("mul", {*lhs, *rhs})})});
-            TensorOperation one;
-            one.name = "scalar";
-            one.number = 1;
-            return addElementwise("sub", {addOperation(std::move(one), /*is_mapped=*/ false), similarity});
+            return addElementwise("sub", {addScalar(1), similarity});
         }
 
         const auto vector = vectors.size() == 1 ? vectors[0] : addElementwise("sub", vectors);
@@ -1490,30 +1657,192 @@ private:
         /// A number for the vector has to be aligned with its elements. If it is not mapped, it already has a dimension of the size 1.
         if (norm.is_mapped)
         {
-            String dimensions;
-            for (size_t i = 0; i < norm.sizes.size(); ++i)
-                dimensions += fmt::format(" (size {})", i);
-            auto aligned = addExpression(fmt::format("(reshape $0{} 1)", dimensions), {norm.number}, {.kind = LoopKind::AddDimension});
-            aligned.is_mapped = true;
-            aligned.sizes = std::move(norm.sizes);
-            aligned.sizes.push_back(1);
-            norm = std::move(aligned);
+            auto sizes = norm.sizes;
+            sizes.push_back(1);
+            norm = addRearrangement({norm}, std::move(sizes), [&](size_t num_steps_dimensions)
+            {
+                String dimensions;
+                for (size_t i = 0; i < norm.sizes.size() + num_steps_dimensions; ++i)
+                    dimensions += fmt::format("(size {}) ", i);
+                return fmt::format("(reshape $0 {}1)", dimensions);
+            });
         }
         return addElementwise("div", {vector, norm});
     }
 
-    /// `arraySlice(array, offset[, length])` with constant numbers. It cuts the first dimension of the array, which has `rank` of them.
-    std::optional<Value> addSlice(const Node & node, const Value & array, size_t rank, const Scope & scope)
-    {
-        const size_t axis = array.sizes.size() - rank;
-        const auto offset = tryGetInteger(node.children.at(1), scope);
-        const auto length = node.children.size() > 2 ? tryGetInteger(node.children[2], scope) : std::nullopt;
-        if (!offset || *offset == 0 || (node.children.size() > 2 && !length) || array.sizes[axis] == TensorShape::UNKNOWN_SIZE)
-            return {};
+    static bool areKnown(const Sizes & sizes) { return !std::ranges::contains(sizes, TensorShape::UNKNOWN_SIZE); }
 
+    /// An operation that does not change the elements. `get_expression` returns it for operands with the given number, 0 or 1, of dimensions
+    /// for the steps of a loop before the others. The operands that are not lists of positions either all are mapped, or none is.
+    template <typename GetExpression>
+    Value addRearrangement(const Values & operands, Sizes sizes, GetExpression && get_expression)
+    {
+        VectorWithMemoryTracking<size_t> numbers;
+        for (const auto & operand : operands)
+            numbers.push_back(operand.number);
+        auto result = addExpression(
+            get_expression(0), std::move(numbers),
+            {.kind = LoopKind::Rearrangement, .number = static_cast<Int64>(sizes.size()), .with_steps = get_expression(1)});
+        result.is_mapped = operands.at(0).is_mapped;
+        result.sizes = std::move(sizes);
+        return result;
+    }
+
+    /// The dimensions for `reshape`. A number is a tensor of the shape `[1]`.
+    static String formatDimensions(const Sizes & sizes, size_t num_steps_dimensions)
+    {
+        if (sizes.empty())
+            return num_steps_dimensions ? "(size 0)" : "1";
+        return fmt::format("{}{}", num_steps_dimensions ? "(size 0) " : "", fmt::join(sizes, " "));
+    }
+
+    Value addReshape(const Value & value, Sizes sizes)
+    {
+        const auto get_expression = [&](size_t num_steps_dimensions)
+        { return fmt::format("(reshape $0 {})", formatDimensions(sizes, num_steps_dimensions)); };
+        return addRearrangement({value}, sizes, get_expression);
+    }
+
+    Value addPart(const Value & array, size_t axis, size_t begin, size_t size)
+    {
+        auto sizes = array.sizes;
+        sizes[axis] = size;
+        return addRearrangement({array}, std::move(sizes), [&](size_t num_steps_dimensions)
+            { return fmt::format("(slice $0 {} {} {})", axis + num_steps_dimensions, begin, size); });
+    }
+
+    using Positions = VectorWithMemoryTracking<UInt32>;
+
+    /// The elements with these positions, from 0, along the axis.
+    Value addSelection(const Value & array, size_t axis, Positions positions)
+    {
+        const bool is_part = std::ranges::adjacent_find(positions, [](UInt32 lhs, UInt32 rhs) { return lhs + 1 != rhs; }) == positions.end();
+        if (is_part)
+            return addPart(array, axis, positions.at(0), positions.size());
+
+        auto sizes = array.sizes;
+        sizes[axis] = positions.size();
+        TensorOperation operation;
+        operation.indices = std::move(positions);
+        const auto indices = addOperation(std::move(operation), /*is_mapped=*/ false);
+        return addRearrangement({array, indices}, std::move(sizes), [&](size_t num_steps_dimensions)
+            { return fmt::format("(gather $0 $1 {})", axis + num_steps_dimensions); });
+    }
+
+    /// The operands have the same sizes, except for the one of the axis.
+    Value addConcat(const Value & lhs, const Value & rhs, size_t axis)
+    {
+        auto sizes = lhs.sizes;
+        sizes[axis] += rhs.sizes[axis];
+        return addRearrangement({lhs, rhs}, std::move(sizes), [&](size_t num_steps_dimensions)
+            { return fmt::format("(concat $0 $1 {})", axis + num_steps_dimensions); });
+    }
+
+    /// A constant tensor of equal elements.
+    std::optional<Value> addFilled(Float64 number, const Sizes & sizes)
+    {
+        const TensorShape shape{.element_type = element_type, .sizes = sizes};
+        if (!areKnown(sizes) || !isTensorType(makeTensorType(shape)))
+            return {};
+        auto & value = filled_values[std::make_pair(number, sizes)];
+        if (value)
+            return value;
+        auto layout = std::make_shared<const TensorLayout>(element_type, sizes);
+        ColumnPtr column = layout->dispatchByElementType([&](auto element) -> ColumnPtr
+            { return ColumnVector<decltype(element)>::create(layout->num_elements, static_cast<decltype(element)>(number)); });
+        for (UInt64 size : sizes | std::views::reverse)
+            column = ColumnFixedArray::create(column, size);
+        TensorOperation operation;
+        operation.constant = TensorConstant{.column = std::move(column), .index = 0, .layout = std::move(layout)};
+        value = addOperation(std::move(operation), /*is_mapped=*/ false);
+        value->sizes = sizes;
+        return value;
+    }
+
+    /// The value repeated along the dimensions that it does not have or that have the size 1 in it.
+    std::optional<Value> addRepeated(const Value & value, const Sizes & sizes)
+    {
+        const auto ones = addFilled(1, sizes);
+        return ones ? std::optional(addElementwise("mul", {*ones, value})) : std::nullopt;
+    }
+
+    /// `size` elements along the axis, each of which is `element`. The other sizes are those of `array`.
+    std::optional<Value> addElements(const Value & array, size_t axis, Value element, size_t size)
+    {
+        const Sizes element_sizes(array.sizes.begin() + axis + 1, array.sizes.end());
+        const size_t num_outer = element.is_mapped ? axis : 0;
+        if (!areKnown(element.sizes) || element.sizes.size() != num_outer + element_sizes.size()
+            || !std::ranges::equal(element.sizes | std::views::drop(num_outer), element_sizes))
+            return {};
+        Sizes sizes = array.sizes;
+        if (element.is_mapped)
+        {
+            sizes = element.sizes;
+            sizes.insert(sizes.begin() + axis, 1);
+            element = addReshape(element, sizes);
+        }
+        sizes[axis] = size;
+        return addRepeated(element, sizes);
+    }
+
+    /// The values one after another along the first dimension of the arrays, which have `rank` dimensions without the additional ones.
+    std::optional<Value> addConcat(Values values, size_t rank)
+    {
+        Sizes outer_sizes;
+        bool is_mapped = false;
+        for (const auto & value : values)
+        {
+            if (value.sizes.size() < rank || !areKnown(value.sizes))
+                return {};
+            if (!value.is_mapped)
+                continue;
+            is_mapped = true;
+            outer_sizes.assign(value.sizes.begin(), value.sizes.end() - rank);
+        }
+        for (auto & value : values)
+        {
+            const auto inner_sizes = value.sizes | std::views::drop(value.sizes.size() - rank);
+            const auto first_sizes = values[0].sizes | std::views::drop(values[0].sizes.size() - rank);
+            /// The result would have arrays of different sizes.
+            if (!std::ranges::equal(inner_sizes | std::views::drop(1), first_sizes | std::views::drop(1)))
+                return {};
+            if (value.is_mapped != is_mapped)
+            {
+                auto sizes = outer_sizes;
+                sizes.insert(sizes.end(), inner_sizes.begin(), inner_sizes.end());
+                const auto repeated = addRepeated(value, sizes);
+                if (!repeated)
+                    return {};
+                value = *repeated;
+                value.is_mapped = true;
+            }
+        }
+        Value result = values.at(0);
+        for (const auto & value : values | std::views::drop(1))
+            result = addConcat(result, value, outer_sizes.size());
+        return result;
+    }
+
+    /// The array with `size` elements added at the beginning or at the end. They are 0 if there is no `element`.
+    std::optional<Value> addPadding(const Value & array, size_t rank, const Value * element, size_t size, bool at_end)
+    {
+        /// The default value of an array is an empty one.
+        if (!element && rank != 1)
+            return {};
+        const auto padding = addElements(array, array.sizes.size() - rank, element ? *element : addScalar(0), size);
+        if (!padding)
+            return {};
+        return at_end ? addConcat({array, *padding}, rank) : addConcat({*padding, array}, rank);
+    }
+
+    /// `arraySlice(array, offset[, length])`
+    std::optional<Value> addSlice(const Value & array, size_t axis, Int64 offset, std::optional<Int64> length)
+    {
         /// Negative numbers count from the end. What is outside of the array is ignored.
         const Int64 size = array.sizes[axis];
-        Int64 begin = *offset > 0 ? *offset - 1 : size + *offset;
+        if (offset == 0)
+            return {};
+        Int64 begin = offset > 0 ? offset - 1 : size + offset;
         Int64 end = size;
         if (length)
             end = *length >= 0 ? begin + *length : size + *length;
@@ -1522,57 +1851,304 @@ private:
         /// There are no empty tensors.
         if (begin >= end)
             return {};
-
-        const UInt64 result_size = end - begin;
-        auto result = addExpression(
-            fmt::format("(slice $0 {} {} {})", axis, begin, result_size), {array.number},
-            {.kind = LoopKind::Slice, .number = static_cast<Int64>(axis), .shape = {static_cast<UInt64>(begin), result_size}});
-        result.is_mapped = array.is_mapped;
-        result.sizes = array.sizes;
-        result.sizes[axis] = result_size;
-        return result;
+        return addPart(array, axis, begin, end - begin);
     }
 
-    std::optional<Value> addCall(const Node & node, const Values & operands, const Scope & scope)
+    /// The positions of the elements of all shingles, combinations or permutations, one after another. Empty if there are none or too many.
+    static Positions getPositionsOfLists(std::string_view name, size_t size, size_t list_size)
+    {
+        Positions result;
+        if (list_size == 0 || list_size > size)
+            return result;
+        if (name == "arrayShingles")
+        {
+            if ((size - list_size + 1) * list_size > max_positions)
+                return result;
+            for (size_t i = 0; i + list_size <= size; ++i)
+                for (size_t j = 0; j < list_size; ++j)
+                    result.push_back(static_cast<UInt32>(i + j));
+            return result;
+        }
+
+        /// In lexicographical order. A position is greater than the previous one for combinations, and not equal to others for permutations.
+        const bool is_combination = name == "arrayCombinations";
+        Positions list;
+        size_t next = 0;
+        while (true)
+        {
+            while (next < size && !is_combination && std::ranges::contains(list, next))
+                ++next;
+            if (next < size)
+            {
+                list.push_back(static_cast<UInt32>(next));
+                next = is_combination ? next + 1 : 0;
+                if (list.size() < list_size)
+                    continue;
+                if (result.size() + list_size > max_positions)
+                    return {};
+                result.insert(result.end(), list.begin(), list.end());
+            }
+            if (list.empty())
+                return result;
+            next = list.back() + 1;
+            list.pop_back();
+        }
+    }
+
+    /// The result for the value of `array`, whose last dimension has the numbers.
+    std::optional<Value> addReduction(std::string_view name, const Value & array)
+    {
+        if (name == "arraySum")
+            return addSum(array);
+        const UInt64 size = array.sizes.back();
+        if (size == TensorShape::UNKNOWN_SIZE)
+            return {};
+        if (name == "arrayAvg")
+        {
+            const auto sum = addSum(array);
+            return sum ? std::optional(addElementwise("div", {*sum, addScalar(static_cast<Float64>(size))})) : std::nullopt;
+        }
+
+        /// `arrayDifference`, whose first element is 0.
+        if (size < 2)
+            return {};
+        const size_t axis = array.sizes.size() - 1;
+        const auto difference = addElementwise("sub", {addPart(array, axis, 1, size - 1), addPart(array, axis, 0, size - 1)});
+        return addPadding(difference, 1, nullptr, 1, /*at_end=*/ false);
+    }
+
+    /// See `getArgumentKinds`. For `ArgumentKind::Shape`, only the sizes of the argument are set, and nothing for constants.
+    std::optional<Value> addCall(const Node & node, const Values & arguments, const Scope & scope)
     {
         const String & name = node.function_base->getName();
-        const size_t rank = getRank(node.children.at(0)->result_type);
+        if (!isIntermediateType(node.result_type) && name != "arrayEnumerate")
+            return {};
+        if (isDistance(name))
+            return std::ranges::all_of(node.children, [](const auto * child) { return getRank(child->result_type) == 1; })
+                ? addDistance(name, arguments) : std::nullopt;
+
+        const auto get_rank = [&](size_t i) { return getRank(node.children[i]->result_type); };
+        if (name == "arrayWithConstant" || name == "replicate")
+        {
+            const bool is_replicate = name == "replicate";
+            const auto & element = arguments[is_replicate ? 0 : 1];
+            const auto size = is_replicate ? std::optional<Int64>(arguments[1].sizes.at(arguments[1].sizes.size() - get_rank(1)))
+                                           : tryGetInteger(node.children[0], scope);
+            if (get_rank(is_replicate ? 0 : 1) != 0 || !size || *size <= 0)
+                return {};
+            auto sizes = element.sizes;
+            sizes.push_back(*size);
+            return addElements({.number = 0, .is_mapped = element.is_mapped, .sizes = sizes}, sizes.size() - 1, element, *size);
+        }
+
+        const size_t array_number = name == "arrayTopK" || name == "arrayBottomK" ? 1 : 0;
+        const auto & array = arguments[array_number];
+        const size_t rank = get_rank(array_number);
+        if (rank == 0 || array.sizes.size() < rank)
+            return {};
+        const size_t axis = array.sizes.size() - rank;
+        const UInt64 size = array.sizes[axis];
+        const Sizes outer_sizes(array.sizes.begin(), array.sizes.begin() + axis);
+        const Sizes element_sizes(array.sizes.begin() + axis + 1, array.sizes.end());
+        const auto with_sizes = [&](const Sizes & inner)
+        {
+            Sizes sizes = outer_sizes;
+            sizes.insert(sizes.end(), inner.begin(), inner.end());
+            return sizes;
+        };
+
+        /// The next functions do not need the other sizes.
+        if (size == TensorShape::UNKNOWN_SIZE)
+            return {};
+        std::optional<Int64> number;
+        if (node.children.size() > 1 && name != "arrayPushBack" && name != "arrayPushFront" && name != "arrayConcat")
+        {
+            number = tryGetInteger(node.children[1 - array_number], scope);
+            if (!number)
+                return {};
+        }
+        if (name == "length")
+            return addScalar(static_cast<Float64>(size));
         if (name == "arraySlice")
-            return addSlice(node, operands.at(0), rank, scope);
-        return rank == 1 ? addDistance(name, operands) : std::nullopt;
+        {
+            const auto length = node.children.size() > 2 ? tryGetInteger(node.children[2], scope) : std::nullopt;
+            return node.children.size() > 2 && !length ? std::nullopt : addSlice(array, axis, *number, length);
+        }
+        if (name == "arrayPopBack")
+            return size > 1 ? std::optional(addPart(array, axis, 0, size - 1)) : std::nullopt;
+        if (name == "arrayPopFront")
+            return size > 1 ? std::optional(addPart(array, axis, 1, size - 1)) : std::nullopt;
+
+        if (!areKnown(array.sizes))
+            return {};
+        if (name == "arrayFlattenedLength")
+        {
+            Float64 num_elements = static_cast<Float64>(size);
+            for (UInt64 other_size : element_sizes)
+                num_elements *= static_cast<Float64>(other_size);
+            return addScalar(num_elements);
+        }
+        if (name == "arrayEnumerate")
+        {
+            auto data = ColumnFloat64::create();
+            for (size_t i = 1; i <= size; ++i)
+                data->insertValue(static_cast<Float64>(i));
+            const auto type = makeTensorType({.element_type = TypeIndex::Float64, .sizes = {size}});
+            const auto tensor_type = makeTensorType({.element_type = element_type, .sizes = {size}});
+            return addConstant(castColumn({ColumnFixedArray::create(ColumnPtr(std::move(data)), size), type, ""}, tensor_type), 0, tensor_type);
+        }
+        if (name == "arrayAvg" || name == "arrayDifference")
+            return addReduction(name, array);
+        if (name == "arrayConcat")
+            return addConcat(arguments, rank);
+        if (name == "arrayPushBack" || name == "arrayPushFront")
+            return addPadding(array, rank, &arguments[1], 1, /*at_end=*/ name == "arrayPushBack");
+
+        if (name == "arrayElement")
+        {
+            const Int64 position = *number > 0 ? *number - 1 : static_cast<Int64>(size) + *number;
+            if (*number == 0 || position < 0 || position >= static_cast<Int64>(size))
+                return {};
+            return addRearrangement({array}, with_sizes(element_sizes), [&](size_t num_steps_dimensions)
+            {
+                return fmt::format(
+                    "(reshape (slice $0 {} {} 1) {})", axis + num_steps_dimensions, position,
+                    formatDimensions(with_sizes(element_sizes), num_steps_dimensions));
+            });
+        }
+        if (name == "arrayTopK" || name == "arrayBottomK")
+        {
+            if (rank != 1 || *number <= 0)
+                return {};
+            const size_t result_size = std::min<UInt64>(*number, size);
+            const bool is_bottom = name == "arrayBottomK";
+            const auto result = addRearrangement(
+                {is_bottom ? addElementwise("neg", {array}) : array}, with_sizes({result_size}),
+                [&](size_t) { return fmt::format("(top_k_values $0 {})", result_size); });
+            return is_bottom ? addElementwise("neg", {result}) : result;
+        }
+        if (name == "arrayTranspose")
+        {
+            if (rank < 2)
+                return {};
+            auto sizes = array.sizes;
+            std::swap(sizes[axis], sizes[axis + 1]);
+            return addRearrangement({array}, sizes, [&](size_t num_steps_dimensions)
+            {
+                VectorWithMemoryTracking<size_t> permutation;
+                for (size_t i = 0; i < sizes.size() + num_steps_dimensions; ++i)
+                    permutation.push_back(i);
+                std::swap(permutation[axis + num_steps_dimensions], permutation[axis + num_steps_dimensions + 1]);
+                return fmt::format("(transpose $0 {})", fmt::join(permutation, " "));
+            });
+        }
+        if (name == "arrayFlatten")
+        {
+            UInt64 num_elements = size;
+            for (UInt64 other_size : element_sizes)
+                num_elements *= other_size;
+            return addReshape(array, with_sizes({num_elements}));
+        }
+
+        if (name == "arrayResize")
+        {
+            const auto * element = node.children.size() > 2 ? &arguments[2] : nullptr;
+            const UInt64 result_size = std::abs(*number);
+            const bool at_end = *number > 0;
+            if (result_size == 0)
+                return {};
+            if (result_size <= size)
+                return addPart(array, axis, at_end ? 0 : size - result_size, result_size);
+            return addPadding(array, rank, element, result_size - size, at_end);
+        }
+        if (name == "arrayShiftLeft" || name == "arrayShiftRight")
+        {
+            const auto * element = node.children.size() > 2 ? &arguments[2] : nullptr;
+            const UInt64 shift = std::abs(*number);
+            const bool is_left = (name == "arrayShiftLeft") == (*number >= 0);
+            if (shift >= size)
+                return {};
+            const auto part = addPart(array, axis, is_left ? shift : 0, size - shift);
+            return shift == 0 ? part : addPadding(part, rank, element, shift, /*at_end=*/ is_left);
+        }
+
+        Positions positions;
+        if (name == "arrayReverse")
+        {
+            for (size_t i = size; i > 0; --i)
+                positions.push_back(static_cast<UInt32>(i - 1));
+            return addSelection(array, axis, std::move(positions));
+        }
+        if (name == "arrayRotateLeft" || name == "arrayRotateRight")
+        {
+            const UInt64 shift = std::abs(*number) % size;
+            const bool is_left = (name == "arrayRotateLeft") == (*number >= 0);
+            for (size_t i = 0; i < size; ++i)
+                positions.push_back(static_cast<UInt32>((i + (is_left ? shift : size - shift)) % size));
+            return addSelection(array, axis, std::move(positions));
+        }
+        if (name == "arrayRemoveAt")
+        {
+            const Int64 removed = *number > 0 ? *number - 1 : static_cast<Int64>(size) + *number;
+            /// The function reports an error for 0, and does nothing for other positions outside of the array.
+            if (*number == 0)
+                return {};
+            for (size_t i = 0; i < size; ++i)
+                if (static_cast<Int64>(i) != removed)
+                    positions.push_back(static_cast<UInt32>(i));
+            return positions.empty() ? std::nullopt : std::optional(addSelection(array, axis, std::move(positions)));
+        }
+
+        /// `arrayShingles`, `arrayCombinations`, `arrayPermutations` and `arrayPartialPermutations`
+        if (number && *number <= 0)
+            return {};
+        const UInt64 list_size = number ? *number : size;
+        positions = getPositionsOfLists(name, size, list_size);
+        if (positions.empty())
+            return {};
+        Sizes sizes{positions.size() / list_size, list_size};
+        sizes.insert(sizes.end(), element_sizes.begin(), element_sizes.end());
+        sizes = with_sizes(sizes);
+        if (!isTensorType(makeTensorType({.element_type = element_type, .sizes = sizes})))
+            return {};
+        return addReshape(addSelection(array, axis, std::move(positions)), std::move(sizes));
     }
 
     std::optional<Value> translateCall(const Node & node, Scope & scope)
     {
-        Values operands;
-        for (size_t i = 0; i < (isDistance(node.function_base->getName()) ? node.children.size() : 1); ++i)
+        const auto kinds = getArgumentKinds(node);
+        Values arguments;
+        for (size_t i = 0; i < kinds.size(); ++i)
         {
-            const auto & type = node.children[i]->result_type;
-            const auto operand = getRank(type) != 0 && isIntermediateType(type) ? translate(node.children[i], scope) : std::nullopt;
-            if (!operand)
+            auto & argument = arguments.emplace_back();
+            if (kinds[i] == ArgumentKind::Constant)
+                continue;
+            const auto value = isTranslatable(node.children[i], scope) ? translate(node.children[i], scope) : std::nullopt;
+            if (!value || value->grown_state)
                 return {};
-            operands.push_back(*operand);
+            argument = *value;
         }
-        return addCall(node, operands, scope);
+        return addCall(node, arguments, scope);
     }
 
-    /// `arraySum(array)` or `arraySum(lambda, array, ...)`
-    std::optional<Value> translateSum(const Node & node, Scope & scope)
+    /// `arraySum(array)` or `arraySum(lambda, array, ...)`, and the other functions of `isReduction`
+    std::optional<Value> translateReduction(const Node & node, Scope & scope)
     {
+        const String & name = node.function_base->getName();
         if (node.children.size() > 1)
         {
             const auto lambda = tryGetLambda(node.children[0], &scope);
             const auto array = lambda ? translateLambdaOfArrays(node, *lambda, scope) : std::nullopt;
-            return array ? addSum(*array) : std::nullopt;
+            return array ? addReduction(name, *array) : std::nullopt;
         }
         if (getRank(node.children.at(0)->result_type) != 1 || !isIntermediateType(node.children[0]->result_type))
             return {};
         const auto array = translate(node.children[0], scope);
-        return array ? addSum(*array) : std::nullopt;
+        return array ? addReduction(name, *array) : std::nullopt;
     }
 
     /// For example, `arrayMap(row -> arrayMap(x -> exp(x), row), matrix)`.
-    /// Either every array has the additional dimensions of the outer function, or none of them.
+    /// If one array has the additional dimensions of the outer function, the others are repeated along them.
     std::optional<Value> translateNestedArrayMap(const Node & node, Scope & scope)
     {
         const auto lambda = getRank(node.result_type) != 0 && isIntermediateType(node.result_type) ? tryGetLambda(node.children.at(0), &scope) : std::nullopt;
@@ -1584,12 +2160,20 @@ private:
     {
         Values arrays;
         std::optional<UInt64> first_size;
+        bool is_mapped = false;
+        /// The additional dimensions of the outer function.
+        Sizes outer_sizes;
         for (size_t i = 1; i < node.children.size(); ++i)
         {
             const auto & type = node.children[i]->result_type;
-            const auto value = getRank(type) != 0 && isIntermediateType(type) ? translate(node.children[i], scope) : std::nullopt;
-            if (!value || (!arrays.empty() && arrays.front().is_mapped != value->is_mapped))
+            const auto value = getRank(type) != 0 && isTranslatable(node.children[i], scope) ? translate(node.children[i], scope) : std::nullopt;
+            if (!value)
                 return {};
+            if (value->is_mapped)
+            {
+                is_mapped = true;
+                outer_sizes.assign(value->sizes.begin(), value->sizes.end() - getRank(type));
+            }
             /// Different sizes are an error, which the function reports.
             const UInt64 size = value->sizes.at(value->sizes.size() - getRank(type));
             if (node.children.size() > 2
@@ -1598,9 +2182,19 @@ private:
             first_size = size;
             arrays.push_back(*value);
         }
-        const bool is_mapped = arrays.at(0).is_mapped;
         for (auto & array : arrays)
+        {
+            if (is_mapped && !array.is_mapped)
+            {
+                auto sizes = outer_sizes;
+                sizes.insert(sizes.end(), array.sizes.begin(), array.sizes.end());
+                const auto repeated = addRepeated(array, sizes);
+                if (!repeated)
+                    return {};
+                array = *repeated;
+            }
             array.is_mapped = true;
+        }
         auto result = translateLambda(lambda, arrays, /*is_map=*/ true);
         if (result)
             result->is_mapped = is_mapped;
@@ -1654,6 +2248,8 @@ private:
     TensorLoop * loop = nullptr;
     UnorderedMapWithMemoryTracking<const Node *, Value> captured_operands;
     MapWithMemoryTracking<std::pair<const IColumn *, size_t>, Value> constant_values;
+    /// By the number and the sizes.
+    MapWithMemoryTracking<std::pair<Float64, Sizes>, std::optional<Value>> filled_values;
     UnorderedMapWithMemoryTracking<String, size_t> numbers_of_operations;
 };
 
@@ -1678,7 +2274,8 @@ std::optional<TensorFunction> tryGetFunctionByShapes(const Node & node, const Ge
         return {};
 
     TensorFunction function;
-    std::optional<TypeIndex> element_type;
+    TypeIndex element_type = any_element_type;
+    VectorWithMemoryTracking<TensorShape> shapes;
     std::optional<Sizes> sizes;
     bool has_same_sizes = true;
     ColumnsWithTypeAndName arguments;
@@ -1690,22 +2287,27 @@ std::optional<TensorFunction> tryGetFunctionByShapes(const Node & node, const Ge
         if (!shape)
             return {};
         function.operands.push_back(node.children[i]);
-        arguments.emplace_back(nullptr, makeTensorType(*shape), node.children[i]->result_name);
+        shapes.push_back(*shape);
         if (shape->sizes.empty())
             continue;
-        if (element_type && *element_type != shape->element_type)
+        if (!LambdaTranslator::mergeElementType(element_type, shape->element_type))
             return {};
-        element_type = shape->element_type;
         has_same_sizes &= !sizes || *sizes == shape->sizes;
         sizes = shape->sizes;
     }
-    if (!element_type)
+    if (element_type == any_element_type)
         return {};
+    for (size_t i = 0; i < shapes.size(); ++i)
+    {
+        if (!shapes[i].sizes.empty())
+            shapes[i].element_type = element_type;
+        arguments.emplace_back(nullptr, makeTensorType(shapes[i]), function.operands[i]->result_name);
+    }
 
     std::optional<TensorOperation> operation;
     if (is_einsum)
     {
-        operation = tryGetTensorOperation(name, arguments, makeTensorType({.element_type = *element_type, .sizes = {}}));
+        operation = tryGetTensorOperation(name, arguments, makeTensorType({.element_type = element_type, .sizes = {}}));
         if (!operation)
             return {};
         sizes = Sizes{};
@@ -1722,7 +2324,7 @@ std::optional<TensorFunction> tryGetFunctionByShapes(const Node & node, const Ge
     else if (is_cast)
     {
         /// It does nothing in the graph, so it is only worth one if it is between other functions.
-        if (*element_type != getElementType(node.result_type) || *sizes != getSizes(node.result_type))
+        if (element_type != getElementType(node.result_type) || *sizes != getSizes(node.result_type))
             return {};
         operation.emplace().expression = fmt::format("(reshape $0 {})", fmt::join(*sizes, " "));
         function.is_cast = true;
@@ -1737,7 +2339,7 @@ std::optional<TensorFunction> tryGetFunctionByShapes(const Node & node, const Ge
     for (size_t i = 0; i < function.operands.size(); ++i)
         operation->operands.push_back(i);
     function.operations.push_back(std::move(*operation));
-    function.shape = {.element_type = *element_type, .sizes = std::move(*sizes)};
+    function.shape = {.element_type = element_type, .sizes = std::move(*sizes)};
     return function;
 }
 
@@ -1747,11 +2349,11 @@ std::optional<TensorFunction> tryGetFunction(const Node & node, const GetShape &
     if (node.type != ActionsDAG::ActionType::FUNCTION || node.column)
         return {};
     const String name = node.function_base->getName();
-    if (name == "arrayMap" || (name == "arraySum" && node.children.size() > 1))
+    if (name == "arrayMap" || (LambdaTranslator::isReduction(name) && node.children.size() > 1))
         return LambdaTranslator::tryTranslateMap(node, get_shape);
     if (name == "arrayFold")
         return LambdaTranslator::tryTranslateFold(node, get_shape);
-    if (LambdaTranslator::isTranslatedCall(name))
+    if (LambdaTranslator::isTranslatedCall(node))
         return LambdaTranslator::tryTranslateCall(node, get_shape);
 
     ColumnsWithTypeAndName arguments;
@@ -1794,11 +2396,15 @@ public:
         return it->second ? &*it->second : nullptr;
     }
 
-    /// The type that a graph takes for the node. An `Array` whose shape is known is a `FixedArray` there.
-    DataTypePtr getOperandType(const Node * node)
+    /// The type that a graph with elements of `element_type` takes for the node. An `Array` whose shape is known is a `FixedArray` there.
+    DataTypePtr getOperandType(const Node * node, TypeIndex element_type)
     {
-        const auto shape = getShape(node);
-        return shape && !shape->sizes.empty() ? makeTensorType(*shape) : node->result_type;
+        auto shape = getShape(node);
+        if (!shape || shape->sizes.empty())
+            return node->result_type;
+        if (shape->element_type == any_element_type)
+            shape->element_type = element_type;
+        return makeTensorType(*shape);
     }
 
     std::optional<TensorShape> getShape(const Node * node)
@@ -1811,14 +2417,12 @@ public:
             return function->shape;
         if (isNativeNumber(type))
             return TensorShape{.element_type = type->getTypeId(), .sizes = {}};
-        auto shape = tryGetTensorShape(type);
-        if (!shape || !node->column || !TensorLayout::isSupportedElementType(shape->element_type))
+        if (!node->column || !isArrayOfNumbers(type))
             return {};
         auto sizes = tryGetSizesOfConstant(*node->column);
-        if (!sizes)
+        if (!sizes || !isTensorType(makeTensorType({.element_type = TypeIndex::Float64, .sizes = *sizes})))
             return {};
-        shape->sizes = std::move(*sizes);
-        return isTensorType(makeTensorType(*shape)) ? shape : std::nullopt;
+        return TensorShape{.element_type = any_element_type, .sizes = std::move(*sizes)};
     }
 
 private:
@@ -1924,8 +2528,10 @@ std::optional<TensorFunction> tryGetTensorFunction(const ActionsDAG::Node & node
         const auto * function = functions.get(other);
         return function && function->shape.element_type == root->shape.element_type ? function : nullptr;
     });
+    if (result.operands.empty())
+        return {};
     for (const auto * operand : result.operands)
-        result.operand_types.push_back(functions.getOperandType(operand));
+        result.operand_types.push_back(functions.getOperandType(operand, result.shape.element_type));
     return result;
 }
 
@@ -2061,12 +2667,15 @@ void ActionsDAG::fuseTensorFunctions(
             const auto it = groups.find(other);
             return it != groups.end() && it->second == &node ? functions.get(other) : nullptr;
         });
+        /// Everything follows from the shapes.
+        if (combined.operands.empty())
+            continue;
         ColumnsWithTypeAndName arguments;
         DataTypes tensor_types;
         for (const auto * operand : combined.operands)
         {
             arguments.emplace_back(operand->column, operand->result_type, operand->result_name);
-            tensor_types.push_back(functions.getOperandType(operand));
+            tensor_types.push_back(functions.getOperandType(operand, combined.shape.element_type));
         }
 
         auto function = createTensorGraphFunction(

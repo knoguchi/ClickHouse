@@ -16,6 +16,7 @@
 #include <Functions/TensorEngine.h>
 #include <Functions/TensorLoopBatches.h>
 #include <Functions/TensorModel.h>
+#include <Functions/TensorOperators.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/TensorWeightCache.h>
 #include <Interpreters/castColumn.h>
@@ -86,7 +87,7 @@ bool isArrayOfNumbers(const State & state)
     return array && WhichDataType(array->getNestedType()).isUInt32();
 }
 
-class FunctionTensorLoop final : public IFunctionBase, public std::enable_shared_from_this<FunctionTensorLoop>
+class FunctionTensorLoop final : public IFunctionBase, public ITensorEngineFunction, public std::enable_shared_from_this<FunctionTensorLoop>
 {
 public:
     FunctionTensorLoop(TensorOperations operations_, TensorLoop loop_, size_t num_arrays_, const ColumnsWithTypeAndName & arguments, DataTypePtr result_type_)
@@ -118,6 +119,16 @@ public:
     bool isSuitableForConstantFolding() const override { return false; }
     bool isSuitableForShortCircuitArgumentsExecution(const DataTypesWithConstInfo & /*arguments*/) const override { return true; }
     ExecutableFunctionPtr prepare(const ColumnsWithTypeAndName &) const override;
+
+    /// Of a loop that computes one step in an iteration, without the operators that count the steps.
+    String getGraphText() const override
+    {
+        TensorGraphText text;
+        for (size_t i = 0; i < argument_types.size(); ++i)
+            text.values.push_back(fmt::format("v{}", i));
+        formatTensorOperations(operations, loop.element_type, text);
+        return fmt::format("(graph (loop steps () (let* ({}) (next) (collect))))", text.bindings);
+    }
 
     ColumnPtr compute(const ColumnsWithTypeAndName & arguments, size_t num_rows) const
     {

@@ -328,6 +328,8 @@ class RuntimeDataflowStatisticsCacheUpdater;
 using RuntimeDataflowStatisticsCacheUpdaterPtr = std::shared_ptr<RuntimeDataflowStatisticsCacheUpdater>;
 
 struct QueryPlanAndSets;
+
+class ExplainedSubqueries;
 using QueryPlanDeserializationCallback = std::function<std::shared_ptr<QueryPlanAndSets>()>;
 
 class TemporaryDataOnDiskScope;
@@ -747,6 +749,8 @@ protected:
     bool settings_differ_from_enclosing_scope = false;
     /// Set for the query that `EXPLAIN` describes: its plan is shown to the user, see `StorageView::readImpl`.
     bool is_explain = false;
+    /// Set for such a query if it is not also run, see `ExplainedSubqueries`.
+    std::shared_ptr<ExplainedSubqueries> explained_subqueries;
     /// Set for the context `system.tables` reads table totals with: a storage that would have to read remote
     /// storage (e.g. data lake metadata) to compute `totalRows`/`totalBytes` returns nullopt instead.
     bool totals_without_storage_access = false;
@@ -2353,6 +2357,9 @@ public:
 
     [[nodiscard]] bool isExplain() const { return is_explain; }
     void setIsExplain(bool value) { is_explain = value; }
+
+    [[nodiscard]] const std::shared_ptr<ExplainedSubqueries> & getExplainedSubqueries() const { return explained_subqueries; }
+    void setExplainedSubqueries(std::shared_ptr<ExplainedSubqueries> value) { explained_subqueries = std::move(value); }
 
     [[nodiscard]] bool totalsWithoutStorageAccess() const { return totals_without_storage_access; }
     void setTotalsWithoutStorageAccess(bool value) { totals_without_storage_access = value; }
