@@ -1295,7 +1295,8 @@ private:
                     for (size_t i = loop_indices.size(); i > 0; --i)
                     {
                         size_t index = loop_indices[i - 1];
-                        if (++counters[index] < layout.sizes[index])
+                        ++counters[index];
+                        if (counters[index] < layout.sizes[index])
                             break;
                         counters[index] = 0;
                     }
