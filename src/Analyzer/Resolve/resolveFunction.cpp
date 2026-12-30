@@ -3658,7 +3658,13 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
         for (auto & function_lambda_argument_index : function_lambda_arguments_indexes)
         {
             auto & lambda_argument = function_arguments[function_lambda_argument_index];
-            auto lambda_to_resolve = lambda_argument->clone();
+
+            /** A lambda that is written in place and that nothing else refers to is resolved without a copy, because
+              * copies of nested lambdas take quadratic time. The references are this argument and `resolved_expressions`.
+              * A lambda with an alias or from another place can be used again, so its original must not change.
+              */
+            const bool is_used_once = lambda_argument->hasOriginalAST() && !lambda_argument->hasAlias() && lambda_argument.use_count() <= 2;
+            auto lambda_to_resolve = is_used_once ? lambda_argument : lambda_argument->clone();
             auto & lambda_to_resolve_typed = lambda_to_resolve->as<LambdaNode &>();
             validateLambdaArgumentNames(lambda_to_resolve_typed, scope);
 
