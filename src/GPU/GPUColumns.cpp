@@ -8,6 +8,7 @@
 
 #include <Columns/ColumnFixedString.h>
 #include <Columns/ColumnString.h>
+#include <DataTypes/DataTypeTensor.h>
 #include <Common/Exception.h>
 #include <Common/typeid_cast.h>
 
@@ -47,8 +48,23 @@ GPUElementType uploadTypeOrThrow(const IDataType & type)
         return *element_type;
     if (const auto element_type = filterElementTypeOf(type))
         return *element_type;
+    if (const auto * tensor = typeid_cast<const DataTypeTensor *>(&type))
+    {
+        switch (tensor->getLayout()->element_type)
+        {
+            case TypeIndex::Float32: return GPUElementType::Float32;
+            case TypeIndex::Float64: return GPUElementType::Float64;
+            default: break;
+        }
+    }
 
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Columns of {} are not supported on the GPU yet", type.getName());
+}
+
+size_t uploadWidthOf(const IDataType & type)
+{
+    const auto * tensor = typeid_cast<const DataTypeTensor *>(&type);
+    return tensor ? tensor->getLayout()->num_elements : 1;
 }
 
 namespace
@@ -122,6 +138,8 @@ const DeviceFixedColumn & fixedOrThrow(const DeviceColumnView & view)
     checkNoNulls(view);
     if (view.kind != GPUColumnKind::Fixed)
         throw Exception(ErrorCodes::LOGICAL_ERROR, "A column of kind {} where one of fixed-width values is expected", view.kind);
+    if (view.fixed.width != 1)
+        throw Exception(ErrorCodes::LOGICAL_ERROR, "A column of {} elements in a row where one of one element is expected", view.fixed.width);
     return view.fixed;
 }
 

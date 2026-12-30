@@ -11,6 +11,10 @@
 
 #include <tensor_engine.h>
 
+#include <array>
+#include <atomic>
+#include <cstring>
+
 
 namespace DB
 {
@@ -69,6 +73,21 @@ inline te_descriptor makeDescriptor(const TensorLayout & layout)
         .shape = layout.shape.data()};
 }
 
+/// The identity of a new constant for `te_batch::cache_key`. It is unique in the process, since the GPU keeps its copies of
+/// the constants for the whole process.
+inline std::array<uint8_t, 16> newConstantIdentity()
+{
+    static std::atomic<UInt64> last{0};
+    std::array<uint8_t, 16> identity{};
+    const UInt64 number = ++last;
+    std::memcpy(identity.data(), &number, sizeof(number));
+    return identity;
+}
+
+/// Whether Tensor Engine has a device, on a stream of the GPU engine of the server, so that `te_matmul_on_device` can take
+/// the memory of that engine. Set at the start of the server.
+inline std::atomic<bool> shares_gpu{false};
+
 /// Drops the device copy of the constant with the 16-byte `identity`, see `te_forget_constant`. It does not throw, since
 /// it is called from destructors.
 inline void forgetConstant(const uint8_t * identity)
@@ -84,13 +103,17 @@ inline void useGPUStream(void * cu_stream)
 {
     te_error error{};
     if (te_gpu_set_stream(0, cu_stream, &error) == TE_OK)
+    {
+        shares_gpu = true;
         return;
+    }
     LOG_WARNING(getLogger("TensorEngine"), "Cannot use the GPU stream, the products with constant inputs run on the CPU: {}", std::string_view(error.message));
 }
 
 /// Stops the use of the GPU: the products run on the CPU, and the device, with its cached weights, is dropped.
 inline void releaseGPU()
 {
+    shares_gpu = false;
     te_gpu_set_device(-1, nullptr);
 }
 

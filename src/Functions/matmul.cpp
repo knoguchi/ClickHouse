@@ -8,8 +8,6 @@
 #include <Functions/IFunction.h>
 #include <Common/assert_cast.h>
 #include <array>
-#include <cstring>
-#include <atomic>
 #include <mutex>
 #include <unordered_map>
 
@@ -25,10 +23,6 @@ namespace ErrorCodes
 
 namespace
 {
-
-/// The identities of the constants that the GPU keeps copies of. They are unique in the process, since the GPU keeps
-/// its copies for the whole process.
-std::atomic<UInt64> last_constant_identity{0};
 
 /// `matmul(lhs, rhs)` multiplies, in every row, the tensor `lhs` by the matrix `rhs`.
 /// The types and the shapes are checked, and the product is computed, by Tensor Engine (see `tensor_engine.h`).
@@ -129,9 +123,7 @@ private:
         if (inserted)
         {
             it->second.first = constant.getDataColumnPtr();
-            it->second.second = {};
-            const UInt64 number = ++last_constant_identity;
-            std::memcpy(it->second.second.data(), &number, sizeof(number));
+            it->second.second = TensorEngine::newConstantIdentity();
         }
         return it->second.second;
     }

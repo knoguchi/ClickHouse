@@ -118,7 +118,7 @@ size_t batchRowsOf(const RangesInDataParts & parts, const GPUReadSettings & read
     {
         if (read.column_types[i] != GPU::GPUElementType::String)
         {
-            row_bytes += static_cast<double>(GPU::sizeOf(read.column_types[i]));
+            row_bytes += static_cast<double>(GPU::sizeOf(read.column_types[i]) * read.column_widths[i]);
             continue;
         }
         size_t bytes = 0;
@@ -203,6 +203,7 @@ void ReadFromGPUCompressedColumns::initializePipeline(QueryPipelineBuilder & pip
     {
         read->columns.emplace_back(column.name, column.type);
         read->column_types.push_back(GPU::uploadTypeOrThrow(*column.type));
+        read->column_widths.push_back(GPU::uploadWidthOf(*column.type));
     }
 
     const size_t rows_to_read = parts.getRowsCountAllParts();
