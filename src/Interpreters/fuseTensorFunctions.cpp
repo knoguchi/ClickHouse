@@ -49,6 +49,11 @@
 namespace DB
 {
 
+namespace ErrorCodes
+{
+    extern const int LOGICAL_ERROR;
+}
+
 namespace
 {
 
@@ -60,6 +65,12 @@ TypeIndex getElementType(const DataTypePtr & type)
 {
     const auto shape = tryGetTensorShape(type);
     return shape ? shape->element_type : type->getTypeId();
+}
+
+/// Integers that a graph takes as they are. Functions that only move elements leave them so, and others convert them.
+bool isConvertedElementType(TypeIndex type)
+{
+    return TensorLayout::isConvertedElementType(type);
 }
 
 /// The type of elements for constant arrays, which are converted to the type of the graph.
@@ -112,11 +123,11 @@ bool isArrayOfUInt(const DataTypePtr & type)
     return rank != 0 && WhichDataType(*element_type).isNativeUInt();
 }
 
-/// An `Array`, whose size the type does not tell, of the elements of tensors.
-bool isArrayOfFloats(const DataTypePtr & type)
+/// An `Array`, whose size the type does not tell, of the elements that the tensors of a graph can have.
+bool isArrayOfElements(const DataTypePtr & type)
 {
     const auto shape = tryGetTensorShape(type);
-    return shape && shape->hasUnknownSizes() && TensorLayout::isSupportedElementType(shape->element_type);
+    return shape && shape->hasUnknownSizes();
 }
 
 bool hasUnknownSizes(const DataTypePtr & type)
@@ -258,6 +269,7 @@ public:
         translator.addCapturedOperands(*lambda);
         const Value accumulator{.number = function.operands.size(), .is_mapped = false, .sizes = getSizes(node.result_type)};
         function.operands.push_back(node.children.back());
+        translator.convertOperands();
         const auto result = translator.translateFold(node, *lambda, accumulator, nullptr);
         if (!result || function.operations.empty() || result->number + 1 != function.operands.size() + function.operations.size())
             return {};
@@ -306,6 +318,14 @@ public:
     /// `arrayMap`, or a function that uses the results of a lambda function. If `filter` is set, it is the argument of `node`.
     static std::optional<TensorFunction> tryTranslateMap(const Node & node, const GetShape & get_shape, const Node * filter = nullptr)
     {
+        /// Without the conversion, there is less to move.
+        auto function = tryTranslateMap(node, get_shape, filter, /*moves_integers=*/ true);
+        return function ? function : tryTranslateMap(node, get_shape, filter, /*moves_integers=*/ false);
+    }
+
+    /// With `moves_integers`, a function that only moves elements which are integers.
+    static std::optional<TensorFunction> tryTranslateMap(const Node & node, const GetShape & get_shape, const Node * filter, bool moves_integers)
+    {
         const String & name = node.function_base->getName();
         const Node & map = filter ? *filter : node;
         const size_t first_array = getNumberOfFirstArray(map);
@@ -323,9 +343,10 @@ public:
                 return {};
             arrays_sizes.push_back(shape->sizes);
         }
+        if (!first || first->element_type == any_element_type || !chooseElementType(first->element_type, node, moves_integers))
+            return {};
         /// A `FixedArray` has the type of the elements in the graph.
-        if (!first || first->element_type == any_element_type
-            || (isTensorType(node.result_type) && getElementType(node.result_type) != first->element_type))
+        if (isTensorType(node.result_type) && getElementType(node.result_type) != first->element_type)
             return {};
         const auto lambda = tryGetLambda(map.children.at(0), nullptr);
         if (!lambda)
@@ -341,6 +362,9 @@ public:
             arrays.push_back({.number = translator.function.operands.size(), .is_mapped = true, .sizes = arrays_sizes[i - first_array]});
             translator.function.operands.push_back(map.children[i]);
         }
+        translator.convertOperands();
+        for (auto & array : arrays)
+            array = translator.getConverted(array);
         auto result = translator.translateLambda(*lambda, arrays, /*is_map=*/ true);
         if (result && name != "arrayMap")
         {
@@ -354,16 +378,76 @@ public:
         auto & function = translator.function;
         if (!result || function.operations.empty() || result->number + 1 != function.operands.size() + function.operations.size())
             return {};
+        if (moves_integers && !onlyMovesElements(function, get_shape))
+            return {};
         function.shape = {.element_type = first->element_type, .sizes = result->sizes};
         return function;
     }
 
-    /// Constant arrays have any type. False if the types are different.
+    /// Constant arrays have any type, and integers are converted. False if the types are different.
     static bool mergeElementType(TypeIndex & type, TypeIndex other)
     {
-        if (type == any_element_type)
+        if (type == any_element_type || (isConvertedElementType(type) && TensorLayout::isSupportedElementType(other)))
             type = other;
-        return other == any_element_type || type == other;
+        return other == any_element_type || type == other || (isConvertedElementType(other) && TensorLayout::isSupportedElementType(type));
+    }
+
+    /// If all arrays have integers, `type` becomes the type of the result, which the graph computes `node` with. False if the result is also
+    /// not floating point: integers are faster without a graph. With `moves_integers`, the type stays, and must be the one of the result.
+    static bool chooseElementType(TypeIndex & type, const Node & node, bool moves_integers)
+    {
+        if (!isConvertedElementType(type))
+            return !moves_integers;
+        const auto [rank, element] = getRankAndElement(node.result_type);
+        if (moves_integers)
+            return rank != 0 && element->getTypeId() == type && !isBool(element->getPtr());
+        type = element->getTypeId();
+        return TensorLayout::isSupportedElementType(type);
+    }
+
+    /// Then a graph can do it before the conversion of the elements.
+    static bool onlyMovesElements(const TensorFunction & function, const GetShape & get_shape)
+    {
+        static constexpr std::string_view names[] = {"concat", "gather", "reshape", "slice", "transpose"};
+        /// Some operations can be unused, for example, a constant that is only a position.
+        const size_t num_operands = function.operands.size();
+        VectorWithMemoryTracking<bool> is_used(function.operations.size(), false);
+        is_used.back() = true;
+        for (size_t i = function.operations.size(); i > 0; --i)
+            if (is_used[i - 1])
+                for (size_t operand : function.operations[i - 1].operands)
+                    if (operand >= num_operands)
+                        is_used[operand - num_operands] = true;
+        return std::ranges::all_of(function.operations, [&](const TensorOperation & operation)
+        {
+            if (!is_used[&operation - function.operations.data()])
+                return true;
+            /// A number has the type that the graph computes with.
+            if (std::ranges::any_of(operation.operands, [&](size_t operand)
+                    { return operand < function.operands.size() && get_shape(function.operands[operand])->sizes.empty(); }))
+                return false;
+            if (operation.einsum)
+                return getEinsumSpec(operation).inputs.size() == 1 && getEinsumSpec(operation).contracted.empty();
+            if (!operation.indices.empty())
+                return true;
+            if (operation.expression.empty())
+                return false;
+            for (size_t begin = operation.expression.find('('); begin != String::npos; begin = operation.expression.find('(', begin + 1))
+            {
+                const std::string_view expression = std::string_view(operation.expression).substr(begin + 1);
+                if (!std::ranges::contains(names, expression.substr(0, expression.find(' '))))
+                    return false;
+            }
+            return true;
+        });
+    }
+
+    static TensorOperation makeConversion(size_t operand, TypeIndex element_type_)
+    {
+        TensorOperation operation;
+        operation.expression = fmt::format("(convert $0 {})", element_type_ == TypeIndex::Float32 ? "Float32" : "Float64");
+        operation.operands.push_back(operand);
+        return operation;
     }
 
     static bool isDistance(std::string_view name)
@@ -463,6 +547,13 @@ public:
 
     static std::optional<TensorFunction> tryTranslateCall(const Node & node, const GetShape & get_shape)
     {
+        /// Without the conversion, there is less to move.
+        auto function = tryTranslateCall(node, get_shape, /*moves_integers=*/ true);
+        return function ? function : tryTranslateCall(node, get_shape, /*moves_integers=*/ false);
+    }
+
+    static std::optional<TensorFunction> tryTranslateCall(const Node & node, const GetShape & get_shape, bool moves_integers)
+    {
         /// The number would be the only result of the graph, or an operand that is faster to compute without it.
         const String & name = node.function_base->getName();
         if (name == "length" || name == "arrayFlattenedLength" || name == "empty" || name == "notEmpty")
@@ -493,7 +584,9 @@ public:
         /// For example, `arrayWithConstant`.
         if (element_type == any_element_type)
             element_type = getElementType(node.result_type);
-        if (!TensorLayout::isSupportedElementType(element_type))
+        else if (!chooseElementType(element_type, node, moves_integers))
+            return {};
+        if (!TensorLayout::isSupportedElementType(element_type) && !moves_integers)
             return {};
 
         LambdaTranslator translator(element_type, &get_shape);
@@ -501,9 +594,15 @@ public:
         for (const auto & [number, type] : types_of_numbers)
             if (!translator.isExactType(type))
                 translator.inexact_operands.insert(number);
+        translator.convertOperands();
+        for (size_t i = 0; i < kinds.size(); ++i)
+            if (kinds[i] == ArgumentKind::Value)
+                arguments[i] = translator.getConverted(arguments[i]);
         const auto result = translator.addCall(node, arguments, {});
         auto & translated = translator.function;
         if (!result || translated.operations.empty() || result->number + 1 != translated.operands.size() + translated.operations.size())
+            return {};
+        if (moves_integers && !onlyMovesElements(translated, get_shape))
             return {};
         translated.shape = {.element_type = element_type, .sizes = result->sizes};
         return translated;
@@ -728,7 +827,8 @@ private:
             if (get_shape)
             {
                 if (const auto shape = (*get_shape)(captured);
-                    shape && (shape->sizes.empty() || shape->element_type == element_type || shape->element_type == any_element_type))
+                    shape && (shape->sizes.empty() || shape->element_type == element_type || shape->element_type == any_element_type
+                              || isConvertedElementType(shape->element_type)))
                     sizes = shape->sizes;
             }
             else if (isSupportedType(captured->result_type) || (isInt8Tensor(captured->result_type) && captured->column))
@@ -747,6 +847,30 @@ private:
         }
     }
 
+    /// Call it after all operands are added, because the operations have the numbers after them. The elements that are integers become
+    /// numbers of the type that the graph computes with.
+    void convertOperands()
+    {
+        if (isConvertedElementType(element_type))
+            return;
+        const size_t num_operands = function.operands.size();
+        for (size_t i = 0; i < num_operands; ++i)
+        {
+            const auto shape = (*get_shape)(function.operands[i]);
+            if (shape && !shape->sizes.empty() && isConvertedElementType(shape->element_type))
+                converted_operands.emplace(i, addOperation(makeConversion(i, element_type), /*is_mapped=*/ false).number);
+        }
+        for (auto & [_, value] : captured_operands)
+            value = getConverted(value);
+    }
+
+    Value getConverted(Value value) const
+    {
+        if (const auto it = converted_operands.find(value.number); it != converted_operands.end())
+            value.number = it->second;
+        return value;
+    }
+
     bool isSupportedType(const DataTypePtr & type) const
     {
         if (isTensorType(type) || (loop && tryGetTensorShape(type)))
@@ -761,7 +885,10 @@ private:
         if (!loop && isArrayOfUInt(type))
             return true;
         const auto shape = tryGetTensorShape(type);
-        return shape ? shape->element_type == element_type || shape->element_type == TypeIndex::Float64 : isNativeNumber(type);
+        if (!shape)
+            return isNativeNumber(type);
+        return shape->element_type == element_type || shape->element_type == TypeIndex::Float64
+            || (!loop && isConvertedElementType(shape->element_type));
     }
 
     /// A value of a type that the graph can compute, or an array of other numbers that is constant or follows from a shape.
@@ -817,7 +944,7 @@ private:
     std::optional<Value> addConstantImpl(const ColumnPtr & column, size_t index, const DataTypePtr & type)
     {
         const bool is_int8 = isInt8Tensor(type);
-        if (!loop && isArrayOfNumbers(type))
+        if (!loop && (isArrayOfNumbers(type) || (isTensorInputType(type) && !isTensorType(type))))
         {
             const ColumnPtr array = column->cut(index, 1);
             const auto sizes = tryGetSizesOfConstant(*array);
@@ -1016,10 +1143,12 @@ private:
         /// If the result of `arrayMap` does not depend on the arguments, it has to be repeated, which is not supported.
         if (!result || result->is_mapped != is_map || result->grown_state)
             return {};
-        if (const TypeIndex type = getElementType(output->result_type);
-            type != element_type && type != TypeIndex::Float64 && (loop || (type != TypeIndex::UInt8 && !isCount(*output))))
+        const TypeIndex type = getElementType(output->result_type);
+        if (type == element_type || type == TypeIndex::Float64)
+            return result;
+        if (loop)
             return {};
-        else if (type == TypeIndex::UInt8)
+        if (type == TypeIndex::UInt8)
             result->max_integer = result->is_mask ? 1 : std::numeric_limits<UInt8>::max();
         else if (isCount(*output))
         {
@@ -1027,6 +1156,10 @@ private:
             for (const auto & argument : arguments)
                 result->max_integer = std::max(*result->max_integer, getNumberOfElements(argument.sizes));
         }
+        else if (!isExactType(type))
+            return {};
+        else if (type != TypeIndex::Float32)
+            result->max_integer = getMaxAbsoluteValue(type);
         return result;
     }
 
@@ -1049,9 +1182,10 @@ public:
     /// The same for an array of this type.
     static bool isExactSumOf(const DataTypePtr & type, UInt64 size, TypeIndex element_type_)
     {
-        if (!isArrayOfUInt(type))
+        const auto [rank, element] = getRankAndElement(type);
+        if (rank == 0 || !isNativeInteger(element->getPtr()))
             return true;
-        return isUInt8(getRankAndElement(type).second->getPtr()) && isExactSum(std::numeric_limits<UInt8>::max(), size, element_type_);
+        return isConvertedElementType(element->getTypeId()) && isExactSum(std::numeric_limits<UInt8>::max(), size, element_type_);
     }
 
 private:
@@ -1061,6 +1195,32 @@ private:
         static const UnorderedSetWithMemoryTracking<std::string_view> functions{
             "arrayCount", "arrayFirstIndex", "arrayLastIndex", "arrayMaxIndex", "arrayMinIndex", "countEqual", "indexOf", "length"};
         return node.type == ActionsDAG::ActionType::FUNCTION && !node.column && functions.contains(node.function_base->getName());
+    }
+
+    /// Of the integers of at most 32 bits.
+    static UInt64 getMaxAbsoluteValue(TypeIndex type)
+    {
+        switch (type)
+        {
+            case TypeIndex::UInt8: return std::numeric_limits<UInt8>::max();
+            case TypeIndex::Int8: return 1ULL << 7;
+            case TypeIndex::UInt16: return std::numeric_limits<UInt16>::max();
+            case TypeIndex::Int16: return 1ULL << 15;
+            case TypeIndex::UInt32: return std::numeric_limits<UInt32>::max();
+            case TypeIndex::Int32: return 1ULL << 31;
+            default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of an integer in a graph of tensors: {}", type);
+        }
+    }
+
+    /// Arithmetic with integers whose result has a larger type, so that it does not overflow, and is not rounded in the graph.
+    bool isExactArithmetic(const Node & node) const
+    {
+        const String & name = node.function_base->getName();
+        if (loop || (name != "plus" && name != "minus" && name != "multiply" && name != "negate"))
+            return false;
+        const auto & type = node.result_type;
+        return isNativeInteger(type) && isExactType(type->getTypeId()) && std::ranges::all_of(node.children, [&](const auto * child)
+            { return isNativeInteger(child->result_type) && child->result_type->getSizeOfValueInMemory() < type->getSizeOfValueInMemory(); });
     }
 
     /// Whether the type of the elements in the graph has all numbers of the type.
@@ -1748,10 +1908,19 @@ private:
             return translateConditional(node, scope);
 
         /// All intermediate values have the type of the elements, so a cast to it does nothing.
-        /// Arithmetic with integers is not translated, because it has a different overflow.
+        /// Arithmetic with integers that can overflow is not translated.
         const bool is_cast = name == "_CAST" || name == "CAST" || name == "toFloat32" || name == "toFloat64";
         const TypeIndex result_element_type = getElementType(node.result_type);
-        if (result_element_type != element_type && (is_cast || result_element_type != TypeIndex::Float64))
+        const bool is_exact_arithmetic = isExactArithmetic(node);
+        if (is_cast)
+        {
+            /// `Bool` has the same number, and is 1 for any other than 0.
+            if (isBool(getRankAndElement(node.result_type).second->getPtr()))
+                return {};
+            if (result_element_type != element_type && !isExactCast(node))
+                return {};
+        }
+        else if (result_element_type != element_type && result_element_type != TypeIndex::Float64 && !is_exact_arithmetic)
             return {};
 
         if (is_cast && isInt8Tensor(node.children.at(0)->result_type) && isSameShape(node.children[0]->result_type, node.result_type, /*same_type=*/ false))
@@ -1802,7 +1971,19 @@ private:
                 || std::ranges::any_of(tensors, [&](const auto & sizes) { return sizes != tensors[0]; })))
             return {};
         result.number = addOperation(std::move(operation), result.is_mapped).number;
+        /// There is no -0 among integers.
+        if (is_exact_arithmetic && (name == "multiply" || name == "negate"))
+            result = addElementwise("add", {result, addScalar(0)});
         return result;
+    }
+
+    /// Of integers that all floating point types have to one of these types.
+    bool isExactCast(const Node & node) const
+    {
+        const auto [rank, element] = getRankAndElement(node.children.at(0)->result_type);
+        const auto [result_rank, result_element] = getRankAndElement(node.result_type);
+        return !loop && rank == result_rank && isNativeInteger(element->getPtr()) && element->getSizeOfValueInMemory() <= sizeof(UInt16)
+            && TensorLayout::isSupportedElementType(result_element->getTypeId());
     }
 
     static bool isComparison(std::string_view name)
@@ -1852,7 +2033,7 @@ private:
 
         /// Integers would be computed as `Float32`.
         const TypeIndex type = node.result_type->getTypeId();
-        if (type != element_type && type != TypeIndex::Float64 && type != TypeIndex::UInt8)
+        if (!isExactType(type) && type != TypeIndex::Float64)
             return {};
         Values arguments;
         for (const auto * child : node.children)
@@ -2159,7 +2340,7 @@ private:
     /// The numbers from 1 to `size`, or in the opposite order. Null if they are not exact.
     std::optional<Value> addPositions(size_t size, bool is_reversed)
     {
-        if (size >= (1ULL << std::numeric_limits<Float32>::digits))
+        if (size >= (1ULL << std::numeric_limits<Float32>::digits) || !TensorLayout::isSupportedElementType(element_type))
             return {};
         const Sizes sizes{size};
         auto layout = std::make_shared<const TensorLayout>(element_type, sizes);
@@ -2779,7 +2960,7 @@ private:
         Sizes sizes{positions.size() / list_size, list_size};
         sizes.insert(sizes.end(), element_sizes.begin(), element_sizes.end());
         sizes = with_sizes(sizes);
-        if (!isTensorType(makeTensorType({.element_type = element_type, .sizes = sizes})))
+        if (!isTensorInputType(makeTensorType({.element_type = element_type, .sizes = sizes})))
             return {};
         return addReshape(addSelection(array, axis, std::move(positions)), std::move(sizes));
     }
@@ -2938,6 +3119,8 @@ private:
     /// Not null in `tryTranslateLoop`.
     TensorLoop * loop = nullptr;
     UnorderedMapWithMemoryTracking<const Node *, Value> captured_operands;
+    /// By the number of the operand, the number of the operation that converts it.
+    UnorderedMapWithMemoryTracking<size_t, size_t> converted_operands;
     /// The operands that are numbers of a type that is rounded in the graph.
     UnorderedSetWithMemoryTracking<size_t> inexact_operands;
     MapWithMemoryTracking<std::pair<const IColumn *, size_t>, Value> constant_values;
@@ -2988,13 +3171,24 @@ std::optional<TensorFunction> tryGetFunctionByShapes(const Node & node, const Ge
         has_same_sizes &= !sizes || *sizes == shape->sizes;
         sizes = shape->sizes;
     }
-    if (element_type == any_element_type)
+    if (element_type == any_element_type || !LambdaTranslator::chooseElementType(element_type, node, /*moves_integers=*/ false))
         return {};
+    /// The operands and, for integers, the results of their conversion.
+    VectorWithMemoryTracking<size_t> numbers;
     for (size_t i = 0; i < shapes.size(); ++i)
     {
+        numbers.push_back(i);
         if (!shapes[i].sizes.empty())
+        {
+            if (isConvertedElementType(shapes[i].element_type))
+            {
+                numbers.back() = function.operands.size() + function.operations.size();
+                function.operations.push_back(LambdaTranslator::makeConversion(i, element_type));
+            }
             shapes[i].element_type = element_type;
-        arguments.emplace_back(nullptr, makeTensorType(shapes[i]), function.operands[i]->result_name);
+        }
+        const auto * operand = function.operands[i];
+        arguments.emplace_back(nullptr, shapes[i].sizes.empty() ? operand->result_type : makeTensorType(shapes[i]), operand->result_name);
     }
 
     std::optional<TensorOperation> operation;
@@ -3020,6 +3214,11 @@ std::optional<TensorFunction> tryGetFunctionByShapes(const Node & node, const Ge
         /// It does nothing in the graph, so it is only worth one if it is between other functions.
         if (element_type != getElementType(node.result_type) || *sizes != getSizes(node.result_type))
             return {};
+        if (!function.operations.empty())
+        {
+            function.shape = {.element_type = element_type, .sizes = std::move(*sizes)};
+            return function;
+        }
         operation.emplace().expression = fmt::format("(reshape $0 {})", fmt::join(*sizes, " "));
         function.is_cast = true;
     }
@@ -3030,8 +3229,7 @@ std::optional<TensorFunction> tryGetFunctionByShapes(const Node & node, const Ge
             return {};
         operation.emplace().name = elementwise.empty() ? std::string_view("softmax") : elementwise;
     }
-    for (size_t i = 0; i < function.operands.size(); ++i)
-        operation->operands.push_back(i);
+    operation->operands = std::move(numbers);
     function.operations.push_back(std::move(*operation));
     function.shape = {.element_type = element_type, .sizes = std::move(*sizes)};
     return function;
@@ -3066,6 +3264,8 @@ std::optional<TensorFunction> tryGetFunction(const Node & node, const GetShape &
         operation->operands.push_back(i);
     function.operations.push_back(std::move(*operation));
     function.shape = {.element_type = getElementType(node.result_type), .sizes = getSizes(node.result_type)};
+    if (isConvertedElementType(function.shape.element_type) && !LambdaTranslator::onlyMovesElements(function, get_shape))
+        return {};
     return function;
 }
 
@@ -3074,7 +3274,7 @@ class TensorFunctions
 {
 public:
     /// With `only_if_faster`, the functions that are faster on their own are not included. `get_shape_of_column` returns the shape of a node
-    /// that is an `Array` of floats and not a function of tensors. Without it, such nodes have no shape.
+    /// that is an `Array` of elements of tensors and not a function of tensors. Without it, such nodes have no shape.
     explicit TensorFunctions(bool only_if_faster_, GetShape get_shape_of_column_ = {})
         : only_if_faster(only_if_faster_), get_shape_of_column(std::move(get_shape_of_column_)) { }
 
@@ -3113,9 +3313,11 @@ public:
             return tryGetTensorShape(type);
         if (const auto * function = get(node))
             return function->shape;
+        if (isTensorInputType(type))
+            return tryGetTensorShape(type);
         if (isNativeNumber(type))
             return TensorShape{.element_type = type->getTypeId(), .sizes = {}};
-        if (!node->column && get_shape_of_column && isArrayOfFloats(type))
+        if (!node->column && get_shape_of_column && isArrayOfElements(type))
             return get_shape_of_column(node);
         if (!node->column || !isArrayOfNumbers(type))
             return {};
@@ -3138,8 +3340,8 @@ bool isWidened(const Node & node, const TensorFunction & function)
 {
     if (function.shape.sizes.empty())
         return false;
-    /// The results of conditions, positions and counts are not rounded.
-    if (isArrayOfUInt(node.result_type))
+    /// Integers are not rounded.
+    if (isNativeInteger(getRankAndElement(node.result_type).second->getPtr()))
         return false;
     return getElementType(node.result_type) != function.shape.element_type;
 }
@@ -3221,16 +3423,28 @@ TensorFunction combineFunctions(const Node * root, GetFunction && get_function)
     return result;
 }
 
+/// Whether the function can be in a graph that computes with elements of `element_type`. Integers are converted after they are moved.
+bool canBeInGraph(const TensorFunction & function, TypeIndex element_type)
+{
+    return function.shape.element_type == element_type || isConvertedElementType(function.shape.element_type);
+}
+
+/// Whether the function can be the last one of a graph, whose result is needed on its own.
+bool canGiveResult(const Node & node, const TensorFunction & function)
+{
+    return TensorLayout::isSupportedElementType(function.shape.element_type) && !isWidened(node, function);
+}
+
 /// `root` and all functions of tensors with elements of the same type whose results it uses. The operands are other nodes.
 std::optional<TensorFunction> tryCombineAll(TensorFunctions & functions, const Node * root)
 {
     const auto * root_function = functions.get(root);
-    if (!root_function || isWidened(*root, *root_function))
+    if (!root_function || !canGiveResult(*root, *root_function))
         return {};
     auto result = combineFunctions(root, [&](const Node * other) -> const TensorFunction *
     {
         const auto * function = functions.get(other);
-        return function && function->shape.element_type == root_function->shape.element_type ? function : nullptr;
+        return function && canBeInGraph(*function, root_function->shape.element_type) ? function : nullptr;
     });
     return result.operands.empty() ? std::nullopt : std::optional(std::move(result));
 }
@@ -3292,14 +3506,14 @@ public:
         bool have_same_sizes = true;
         for (size_t i = 0; i < arguments.size() && have_same_sizes; ++i)
         {
-            if (!isArrayOfFloats(arguments[i].type))
+            if (!isArrayOfElements(arguments[i].type))
                 continue;
             tensors[i].column = arguments[i].column->convertToFullColumnIfReplicated();
             const auto * constant = typeid_cast<const ColumnConst *>(tensors[i].column.get());
             auto & shape = shapes[i].emplace(TensorShape{.element_type = tryGetTensorShape(arguments[i].type)->element_type, .sizes = {}});
             ColumnPtr converted = tryConvertToFixedArrays(constant ? constant->getDataColumnPtr() : tensors[i].column, shape.sizes);
             tensors[i].type = converted ? makeTensorType(shape) : nullptr;
-            have_same_sizes = converted && isTensorType(tensors[i].type);
+            have_same_sizes = converted && isTensorInputType(tensors[i].type);
             if (have_same_sizes)
                 tensors[i].column = constant ? ColumnConst::create(converted, input_rows_count) : converted;
         }
@@ -3542,11 +3756,16 @@ void ActionsDAG::fuseTensorFunctions(
 
     GetShape get_assumed_shape;
     if (with_arrays)
-        get_assumed_shape = [assumed_size = getAssumedSize(nodes)](const Node * node)
+        get_assumed_shape = [assumed_size = getAssumedSize(nodes)](const Node * node) -> std::optional<TensorShape>
         {
             auto shape = tryGetTensorShape(node->result_type);
             std::ranges::replace(shape->sizes, TensorShape::UNKNOWN_SIZE, assumed_size);
-            return shape && isTensorType(makeTensorType(*shape)) ? shape : std::nullopt;
+            /// There is no `FixedArray` of so many elements.
+            UInt64 num_elements = 1;
+            for (UInt64 size : shape->sizes)
+                if (common::mulOverflow(num_elements, size, num_elements) || num_elements > TensorLayout::MAX_VALUE_BYTES)
+                    return {};
+            return isTensorInputType(makeTensorType(*shape)) ? shape : std::nullopt;
         };
     TensorFunctions functions(/*only_if_faster=*/ true, get_assumed_shape);
     size_t num_functions = 0;
@@ -3588,9 +3807,9 @@ void ActionsDAG::fuseTensorFunctions(
         {
             auto & node_group = groups[node];
             /// Only functions with elements of the same type can be in one graph.
-            if (node_group && functions.get(node_group)->shape.element_type != function->shape.element_type)
+            if (node_group && !canBeInGraph(*function, functions.get(node_group)->shape.element_type))
                 node_group = nullptr;
-            if (!node_group && !isWidened(*node, *function))
+            if (!node_group && canGiveResult(*node, *function))
                 node_group = node;
             group = node_group;
             /// A loop is worth a graph also on its own.
@@ -3652,7 +3871,7 @@ void ActionsDAG::fuseTensorFunctions(
         auto function = createTensorGraphFunction(
             std::move(combined.operations), arguments, tensor_types, makeTensorType(combined.shape), node.result_type);
 
-        if (std::ranges::any_of(combined.operands, [](const auto * operand) { return !operand->column && isArrayOfFloats(operand->result_type); }))
+        if (std::ranges::any_of(combined.operands, [](const auto * operand) { return !operand->column && isArrayOfElements(operand->result_type); }))
         {
             combined.operands.clear();
             auto expression = cloneForArguments(node, [&](const Node & other)

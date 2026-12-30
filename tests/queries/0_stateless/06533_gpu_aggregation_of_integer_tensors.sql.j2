@@ -1,0 +1,48 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+-- Tensors of `UInt8` and `Int8` are uploaded as they are, and converted to `Float32` on the GPU.
+-- Every query runs on the GPU and then on the CPU, with the same rounded results in the reference.
+
+SET allow_experimental_fixed_array_type = 1;
+SET max_bytes_ratio_before_external_group_by = 0;
+SET log_queries = 1;
+-- The GPU does not take a read distributed across replicas.
+SET enable_parallel_replicas = 0, automatic_parallel_replicas_mode = 0;
+
+DROP TABLE IF EXISTS gpu_images;
+CREATE TABLE gpu_images (id UInt64, k UInt8, flag UInt8, u FixedArray(2, 4, 3, UInt8), i FixedArray(8, Int8)) ENGINE = MergeTree ORDER BY id
+SETTINGS min_bytes_for_wide_part = 0, min_rows_for_wide_part = 0, ratio_of_defaults_for_sparse_serialization = 1;
+INSERT INTO gpu_images SELECT
+    number, number % 3, number % 10,
+    arrayMap(y -> arrayMap(x -> arrayMap(c -> (number * 7 + y * 31 + x * 5 + c) % 256, range(3)), range(4)), range(2)),
+    arrayMap(x -> (number + x * 40) % 256 - 128, range(8))
+FROM numbers(100000);
+
+{% set queries = [
+    ("uint8", "sum(arraySum(arrayFlatten(u::FixedArray(2, 4, 3, Float32) * 2))), avg(arraySum(r -> arraySum(p -> toFloat32(p[1] / 2), r), u::FixedArray(2, 4, 3, Float32)))", 1),
+    ("int8", "sum(arraySum(i::FixedArray(8, Float32) * 0.5))", 1),
+    ("float64", "sum(arraySum(arrayMap(x -> x / 2, i)))", 0),
+] -%}
+{% for name, query, is_on_gpu in queries -%}
+{% for is_gpu in [1, 0] -%}
+SELECT '{{ name }}, {{ "GPU" if is_gpu else "CPU" }}';
+SELECT k, count(), arrayMap(x -> round(x, 1), [{{ query }}]) FROM gpu_images WHERE flag < 3 GROUP BY k ORDER BY k
+SETTINGS allow_experimental_gpu_aggregation = {{ is_gpu }}{% if is_gpu %}, log_comment = '06533_integers_{{ name }}'{% endif %};
+{% endfor -%}
+{% endfor -%}
+
+SYSTEM FLUSH LOGS query_log;
+
+SELECT 'aggregated on the GPU as expected, if there is one';
+SELECT
+    log_comment,
+    (ProfileEvents['GPUAggregationBatches'] > 0) = (log_comment != '06533_integers_float64')
+        OR (SELECT value != '1' FROM system.build_options WHERE name = 'USE_GPU')
+FROM system.query_log
+WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE '06533\_integers\_%'
+    AND event_date >= yesterday()
+ORDER BY log_comment, event_time_microseconds DESC
+LIMIT 1 BY log_comment;
+
+DROP TABLE gpu_images;

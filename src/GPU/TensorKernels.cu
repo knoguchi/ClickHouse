@@ -84,7 +84,9 @@ __host__ void copyRowsAt(
         {
             case GPUElementType::Float32: copyRows<float>(from, width, positions, rows, to, stream); return;
             case GPUElementType::Float64: copyRows<double>(from, width, positions, rows, to, stream); return;
-            default: throwGPUError("a tensor on the device of elements other than Float32 and Float64");
+            case GPUElementType::Int8:
+            case GPUElementType::UInt8: copyRows<uint8_t>(from, width, positions, rows, to, stream); return;
+            default: throwGPUError("a tensor on the device of elements other than Float32, Float64, Int8 and UInt8");
         }
     });
 }

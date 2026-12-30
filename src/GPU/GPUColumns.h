@@ -20,7 +20,7 @@ std::optional<GPUElementType> columnTypeOf(const IDataType & type);
 GPUElementType columnTypeOrThrow(const IDataType & type);
 
 /// Also a `FixedString` key and a `Date`, `Date32` or `DateTime`, as the integers they are stored as.
-/// Also a `FixedArray` of `Float32` or `Float64`, as its elements, of which a row has `uploadWidthOf`.
+/// Also a `FixedArray` of `Float32`, `Float64`, `Int8` or `UInt8`, as its elements, of which a row has `uploadWidthOf`.
 GPUElementType uploadTypeOrThrow(const IDataType & type);
 
 /// The elements of a row of a column of `type`: of a `FixedArray`, those of all its dimensions, and one of any other type.

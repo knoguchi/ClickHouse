@@ -15,6 +15,8 @@ data type, the subscripts and `einsum`.
    transfer in both directions, however fast it is.
 5. Tensors of floats keep the type of their elements. `Float32` does not become `Float64`. This includes the values in a graph for which
    the functions of `Array` have elements of `Float64`, so the sum of `arraySum` is rounded to `Float32` in a graph of `Float32`.
+6. A tensor of `UInt8` or `Int8`, for example, an image, is used in the same functions as a tensor of floats. The conversion is not visible
+   in SQL. See "Integers" below.
 
 `tensor_run` and `matmul` are for experiments, and are exceptions to the first principle.
 
@@ -89,6 +91,20 @@ disabled by default because the elements of a graph of `Float32` are rounded to 
 (`FunctionTensorGraphOfArrays`): if they are the same in all rows, the block is computed as a graph, which is kept for the next block of the
 same sizes. Otherwise it is computed as usual. Such functions are not computed between `WHERE` and `GROUP BY` on the GPU, and not in loops.
 
+## Integers
+
+A `FixedArray` or an `Array` of `UInt8` or `Int8` is an input of a graph as it is, with one byte for each element, also on the GPU.
+
+- Functions that only move elements, such as `image[][][1]`, `arraySlice` and `arrayReverse`, move the integers. The other functions convert
+  them with the operator `convert` of TE: `0.299 * image[][][1]` is `slice → reshape → convert → mul`.
+- The type of the graph is the one of the result in ClickHouse. `x / 255` is a `Float64`, so the graph computes `Float64`, which TE does only
+  on the CPU. `toFloat32(x / 255)` or `image::FixedArray(720, 1280, 3, Float32)` makes it a graph of `Float32`, which can run on the GPU.
+- `plus`, `minus`, `multiply` and `negate` of integers are in a graph if the type of the result is larger than those of the arguments, so
+  that it does not overflow, and the graph has all its numbers: `(x - 128) / 128` for `UInt8`.
+- If the result is an integer too, for example, `arraySum(x -> x * x, v)` or `arraySort(v)`, the function is computed without a graph,
+  because the loops of ClickHouse for integers are faster than a conversion to `Float64`.
+- Wider integers are not inputs of a graph.
+
 ## Functions of arrays
 
 The build has 124 functions in the category `Arrays`, without aliases. The operators in the tables are those that `EXPLAIN` shows. `reshape`, and `mul` with a constant, are left out where they only prepare the arguments.
@@ -126,6 +142,7 @@ These operators were added to TE for the functions of arrays, on the CPU, CUDA a
 | `reduce_max`, `reduce_min` | `arrayMax`, `arrayMin`, `arrayMaxIndex`, `arrayMinIndex`, `LinfNorm`, `LinfDistance`, `LinfNormalize`, `arrayExists`, `arrayAll`, `has`, `hasAll`, `hasAny`, `indexOf`, `arrayFirst`, `arrayLast`, `arrayFirstIndex`, `arrayLastIndex` |
 | `reduce_prod` | `arrayProduct` |
 | `cumulative_sum` | `arrayCumSum` |
+| `convert` | A tensor of `UInt8` or `Int8` in a function that computes, `CAST` of it to `Float32` or `Float64` |
 | `cumulative_max`, `to_uint32` (positions for `gather`) | `arrayFill`, `arrayReverseFill` |
 | `cumulative_min` | Not used yet |
 | `top_k_values` of all elements, with a lambda `top_k_indices` and `gather` | `arraySort`, `arrayReverseSort`, `arrayPartialSort`, `arrayPartialReverseSort` |
@@ -217,14 +234,29 @@ The 40 tokens that were compared are equal to those of a NumPy implementation.
 
 Most of the 0.25 s is the analysis and the planning of the query, which gives names to values with nested lambdas.
 
+Tensors of `UInt8` on the CPU, 2026-12-30, one thread, tables of the engine `Memory`:
+
+| | Separate functions | Graph |
+| --- | --- | --- |
+| Grayscale of 16 images of 720 × 1280 × 3, `Float64` | 140 ms | 55 ms |
+| Two channels of them, `Float32` | 101 ms | 31 ms |
+| `arraySum(arrayMap(x -> x / 255, v))`, 100 000 vectors of 1024 | 271 ms | 53 ms |
+
+`sum(arraySum(v::FixedArray(1024, Float32) * 0.5))` with `GROUP BY` of 200 000 vectors in `MergeTree`, 8 threads: 187 ms with separate functions,
+28 ms with a graph on the CPU, and 15 ms on the GPU.
+
 ## When a graph is slower
 
 On the CPU, TE calls every operation for every row, so a graph of short vectors can be slower than the functions of ClickHouse. For the norms
 and distances this is so below about 256 elements, so shorter ones are computed as usual, except in lambda functions, loops and on the GPU.
 Graphs of other functions, such as `arraySum`, can be slower for vectors of about 8 elements, and are not excluded.
 
+TE stores the result of every operation, so a value that is larger than the cache of the CPU, such as an image, is written to memory once for
+each of them. With blocks of one image, as `MergeTree` reads them, the grayscale in `Float64` takes 145 ms for 40 images, and 131 ms with
+separate functions.
+
 A graph without products of matrices is computed in batches of rows that fit in the cache of the CPU.
 
 ## Tests
 
-`06502` to `06531` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522` and `06524` need a GPU.
+`06502` to `06533` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522`, `06524` and `06533` need a GPU.

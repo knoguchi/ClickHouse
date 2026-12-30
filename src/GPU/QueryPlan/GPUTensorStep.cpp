@@ -222,7 +222,8 @@ private:
         for (size_t i = 0; i < positions.size(); ++i)
         {
             const auto & column = graph.columns[i];
-            const size_t width = isTensorType(column.type) ? tryGetTensorLayout(column.type)->num_elements : 1;
+            const auto tensor_layout = tryGetTensorInputLayout(column.type);
+            const size_t width = tensor_layout ? tensor_layout->num_elements : 1;
             arguments.push_back(columnOf(chunk, positions[i], column, width).data);
         }
 

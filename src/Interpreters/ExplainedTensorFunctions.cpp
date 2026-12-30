@@ -14,6 +14,7 @@
 #include <Functions/FunctionsMiscellaneous.h>
 #include <Functions/IFunctionAdaptors.h>
 #include <Functions/TensorGraph.h>
+#include <Functions/TensorLayout.h>
 #include <Functions/TensorOperators.h>
 #include <Interpreters/ActionsDAG.h>
 #include <Interpreters/Context.h>
@@ -99,7 +100,7 @@ bool hasArrayOfFloats(const DataTypePtr & type)
     if (const auto * tuple = typeid_cast<const DataTypeTuple *>(type.get()))
         return std::ranges::any_of(tuple->getElements(), hasArrayOfFloats);
     const auto shape = tryGetTensorShape(type);
-    return shape && shape->element_type != TypeIndex::Int8;
+    return shape && TensorLayout::isSupportedElementType(shape->element_type);
 }
 
 /// Functions that only pass tensors on. A subquery that reads weights usually has no others.
@@ -209,7 +210,7 @@ bool callsTensorEngine(const IQueryTreeNode & root)
         const auto & types = function.getArgumentTypes();
         /// Any computation with tensors can become a part of a graph. It does not matter here if it does not.
         if (isComputedByTensorEngine(name, types) || (name == "arrayFold" && hasArrayOfFloats(function.getResultType()))
-            || (isComputation(name) && std::ranges::any_of(types, isTensorType)))
+            || (isComputation(name) && std::ranges::any_of(types, isTensorInputType)))
             return true;
     }
     return false;

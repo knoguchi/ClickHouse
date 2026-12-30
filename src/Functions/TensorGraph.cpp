@@ -77,9 +77,27 @@ constexpr size_t max_cached_models = 4;
 
 DataTypePtr getNumberType(TypeIndex element_type)
 {
-    if (element_type == TypeIndex::Float32)
-        return make_intrusive<DataTypeFloat32>();
-    return make_intrusive<DataTypeFloat64>();
+    switch (element_type)
+    {
+        case TypeIndex::Float32: return make_intrusive<DataTypeFloat32>();
+        case TypeIndex::Float64: return make_intrusive<DataTypeFloat64>();
+        case TypeIndex::Int8: return make_intrusive<DataTypeInt8>();
+        case TypeIndex::UInt8: return make_intrusive<DataTypeUInt8>();
+        default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
+    }
+}
+
+/// In the text format of Tensor Engine.
+std::string_view getElementTypeName(TypeIndex element_type)
+{
+    switch (element_type)
+    {
+        case TypeIndex::Float32: return "Float32";
+        case TypeIndex::Float64: return "Float64";
+        case TypeIndex::Int8: return "Int8";
+        case TypeIndex::UInt8: return "UInt8";
+        default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
+    }
 }
 
 /// Computes a graph of operations on tensors with fixed shapes in every row.
@@ -87,8 +105,18 @@ DataTypePtr getNumberType(TypeIndex element_type)
 class FunctionTensorGraph final : public IFunction, public ITensorEngineFunction
 {
 public:
-    FunctionTensorGraph(String name_, size_t num_arguments_, TensorOperations operations_, bool has_number_as_result_)
+    /// The types of the elements of the arguments and in the graph.
+    struct ElementTypes
+    {
+        VectorWithMemoryTracking<TypeIndex> arguments;
+        TypeIndex graph;
+    };
+
+    /// Without `element_types_`, all tensors have elements of the same type, whichever it is.
+    FunctionTensorGraph(
+        String name_, size_t num_arguments_, TensorOperations operations_, bool has_number_as_result_, std::optional<ElementTypes> element_types_ = {})
         : name(std::move(name_)), num_arguments(num_arguments_), operations(std::move(operations_)), has_number_as_result(has_number_as_result_)
+        , element_types(std::move(element_types_))
     {
     }
 
@@ -103,21 +131,22 @@ public:
 
     DataTypePtr getReturnTypeImpl(const DataTypes & arguments) const override
     {
-        const auto first_tensor = std::ranges::find_if(arguments, isTensorType);
+        const auto is_tensor = element_types ? isTensorInputType : isTensorType;
+        const auto first_tensor = std::ranges::find_if(arguments, is_tensor);
         for (size_t i = 0; i < arguments.size(); ++i)
-            if (!isTensorType(arguments[i]) && (first_tensor == arguments.end() || !isNativeNumber(arguments[i])))
+            if (!is_tensor(arguments[i]) && (first_tensor == arguments.end() || !isNativeNumber(arguments[i])))
                 throw Exception(
                     ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
                     "Illegal type {} of argument {} of function {}, expected FixedArray of Float32 or Float64",
                     arguments[i]->getName(), i + 1, name);
 
-        const TypeIndex element_type = tryGetTensorLayout(*first_tensor)->element_type;
+        const TypeIndex element_type = element_types ? element_types->graph : tryGetTensorLayout(*first_tensor)->element_type;
         VectorWithMemoryTracking<TensorLayoutPtr> layouts;
         VectorWithMemoryTracking<te_descriptor> descriptors;
         for (size_t i = 0; i < arguments.size(); ++i)
         {
-            const auto & layout = layouts.emplace_back(tryGetTensorLayout(arguments[i]));
-            if (layout && layout->element_type != element_type)
+            const auto & layout = layouts.emplace_back(tryGetTensorInputLayout(arguments[i]));
+            if (layout && layout->element_type != (element_types ? element_types->arguments[i] : element_type))
                 throw Exception(
                     ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
                     "Illegal type {} of argument {} of function {}, expected elements of the same type as in {}",
@@ -154,7 +183,7 @@ public:
         for (const auto & argument : arguments)
         {
             ColumnPtr column = argument.column;
-            if (auto layout = tryGetTensorLayout(argument.type))
+            if (auto layout = tryGetTensorInputLayout(argument.type))
             {
                 /// It is better to copy repeated vectors than to compute every one of them on its own.
                 if (layout->getRank() < 2)
@@ -338,10 +367,10 @@ private:
         const VectorWithMemoryTracking<Argument> & arguments,
         VectorWithMemoryTracking<TensorOperationInput> & operation_inputs) const
     {
-        const std::string_view type_name = element_type == TypeIndex::Float32 ? "Float32" : "Float64";
         TensorGraphText text;
         for (size_t i = 0; i < num_arguments; ++i)
         {
+            const std::string_view type_name = getElementTypeName(element_types ? element_types->arguments[i] : element_type);
             text.values.push_back(fmt::format("v{}", i));
             if (arguments[i].shared)
                 text.declarations += fmt::format("(shared v{} {} ({}))", i, type_name, fmt::join(arguments[i].tensor->layout->shape, " "));
@@ -357,7 +386,8 @@ public:
     String getGraphText() const override
     {
         VectorWithMemoryTracking<TensorOperationInput> operation_inputs;
-        return formatGraph(TypeIndex::Float32, VectorWithMemoryTracking<Argument>(num_arguments), operation_inputs);
+        const TypeIndex element_type = element_types ? element_types->graph : TypeIndex::Float32;
+        return formatGraph(element_type, VectorWithMemoryTracking<Argument>(num_arguments), operation_inputs);
     }
 
     static te_descriptor makeNumberDescriptor(TypeIndex element_type)
@@ -375,6 +405,7 @@ private:
     const size_t num_arguments;
     const TensorOperations operations;
     const bool has_number_as_result;
+    const std::optional<ElementTypes> element_types;
 
     /// The types of the arguments are the same for all calls. Guarded by `models_mutex`, since all threads of the query use the function.
     mutable std::mutex models_mutex;
@@ -455,7 +486,7 @@ FunctionPtr createTensorFunction(String name, std::string_view operation, size_t
 
 void formatTensorOperations(const TensorOperations & operations, TypeIndex element_type, TensorGraphText & text)
 {
-    const std::string_view type_name = element_type == TypeIndex::Float32 ? "Float32" : "Float64";
+    const std::string_view type_name = getElementTypeName(element_type);
     for (const auto & operation : operations)
     {
         VectorWithMemoryTracking<String> operands;
@@ -478,7 +509,7 @@ void formatTensorOperations(const TensorOperations & operations, TypeIndex eleme
         {
             const auto & layout = *operation.constant->layout;
             text.declarations += fmt::format(
-                "(shared {} {} ({}))", value, layout.element_type == TypeIndex::Int8 ? std::string_view("Int8") : type_name, fmt::join(layout.shape, " "));
+                "(shared {} {} ({}))", value, getElementTypeName(layout.element_type), fmt::join(layout.shape, " "));
             text.inputs.push_back({.constant = operation.constant, .indices = {}});
         }
         else if (!operation.indices.empty())
@@ -526,6 +557,22 @@ bool isTensorType(const DataTypePtr & type)
     return rank > 0 && rank <= TE_MAX_RANK && TensorLayout::isSupportedElementType(element_type->getTypeId());
 }
 
+bool isTensorInputType(const DataTypePtr & type)
+{
+    if (isTensorType(type))
+        return true;
+    const auto shape = tryGetTensorShape(type);
+    return shape && !shape->hasUnknownSizes() && TensorLayout::isConvertedElementType(shape->element_type);
+}
+
+TensorLayoutPtr tryGetTensorInputLayout(const DataTypePtr & type)
+{
+    if (!isTensorInputType(type))
+        return nullptr;
+    auto shape = tryGetTensorShape(type);
+    return std::make_shared<const TensorLayout>(shape->element_type, std::move(shape->sizes));
+}
+
 std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type)
 {
     TensorShape shape;
@@ -546,10 +593,10 @@ std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type)
             break;
     }
     shape.element_type = element_type->getTypeId();
-    const bool is_int8 = shape.element_type == TypeIndex::Int8;
-    if (shape.sizes.empty() || shape.sizes.size() > TE_MAX_RANK || (!is_int8 && !TensorLayout::isSupportedElementType(shape.element_type)))
+    const bool is_converted = TensorLayout::isConvertedElementType(shape.element_type);
+    if (shape.sizes.empty() || shape.sizes.size() > TE_MAX_RANK || (!is_converted && !TensorLayout::isSupportedElementType(shape.element_type)))
         return {};
-    size_t max_elements = TensorLayout::MAX_VALUE_BYTES / (is_int8 ? sizeof(Int8) : sizeof(Float64));
+    size_t max_elements = TensorLayout::MAX_VALUE_BYTES / (is_converted ? sizeof(UInt8) : sizeof(Float64));
     for (UInt64 size : shape.sizes)
     {
         if (size == TensorShape::UNKNOWN_SIZE)
@@ -749,6 +796,22 @@ FunctionOverloadResolverPtr tryGetTensorArithmetic(std::string_view function_nam
     return std::make_shared<FunctionToOverloadResolverAdaptor>(createTensorFunction(String(function_name), operation, 2));
 }
 
+namespace
+{
+
+FunctionTensorGraph::ElementTypes getElementTypes(const DataTypes & arguments, const DataTypePtr & result)
+{
+    FunctionTensorGraph::ElementTypes types{.arguments = {}, .graph = isTensorType(result) ? tryGetTensorLayout(result)->element_type : result->getTypeId()};
+    for (const auto & argument : arguments)
+    {
+        const auto layout = tryGetTensorInputLayout(argument);
+        types.arguments.push_back(layout ? layout->element_type : types.graph);
+    }
+    return types;
+}
+
+}
+
 FunctionBasePtr createTensorGraphFunction(
     TensorOperations operations, const ColumnsWithTypeAndName & arguments, const DataTypes & tensor_types,
     const DataTypePtr & tensor_result_type, const DataTypePtr & result_type)
@@ -767,8 +830,9 @@ FunctionBasePtr createTensorGraphFunction(
         tensors[i].column = nullptr;
         is_converted = true;
     }
-    auto graph = FunctionToOverloadResolverAdaptor(
-        std::make_shared<FunctionTensorGraph>("tensorGraph", arguments.size(), std::move(operations), !isTensorType(tensor_result_type))).build(tensors);
+    auto graph = FunctionToOverloadResolverAdaptor(std::make_shared<FunctionTensorGraph>(
+        "tensorGraph", arguments.size(), std::move(operations), !isTensorType(tensor_result_type), getElementTypes(tensor_types, tensor_result_type)))
+        .build(tensors);
     if (!graph->getResultType()->equals(*tensor_result_type))
         throw Exception(
             ErrorCodes::LOGICAL_ERROR, "Unexpected type of a graph of tensors: {}, expected {}",
@@ -787,8 +851,11 @@ struct TensorGraphOnGPU::Impl
     TensorLayoutPtr result;
     size_t num_operations;
 
-    Impl(TensorOperations operations, const VectorWithMemoryTracking<FunctionTensorGraph::Argument> & arguments, VectorWithMemoryTracking<TensorLayoutPtr> layouts_, size_t num_operations_, bool has_number_as_result)
-        : function("tensorGraph", arguments.size(), std::move(operations), has_number_as_result)
+    Impl(
+        TensorOperations operations, const VectorWithMemoryTracking<FunctionTensorGraph::Argument> & arguments, const DataTypes & types,
+        VectorWithMemoryTracking<TensorLayoutPtr> layouts_, size_t num_operations_, bool has_number_as_result)
+        : function(
+              "tensorGraph", arguments.size(), std::move(operations), has_number_as_result, getElementTypes(types, make_intrusive<DataTypeFloat32>()))
         , model(function, TypeIndex::Float32, arguments)
         , layouts(std::move(layouts_))
         , num_operations(num_operations_)
@@ -823,8 +890,8 @@ TensorGraphOnGPU::tryCreate(const TensorOperations & operations, const ColumnsWi
         const auto * constant = argument.column ? typeid_cast<const ColumnConst *>(argument.column.get()) : nullptr;
         if (argument.column && !constant)
             return nullptr;
-        const auto layout = isTensorType(argument.type) ? tryGetTensorLayout(argument.type) : nullptr;
-        if (layout ? layout->element_type != TypeIndex::Float32 : !constant && !WhichDataType(argument.type).isFloat32())
+        const auto layout = tryGetTensorInputLayout(argument.type);
+        if (layout ? layout->element_type == TypeIndex::Float64 : !constant && !WhichDataType(argument.type).isFloat32())
             return nullptr;
 
         if (constant && !layout)
@@ -867,7 +934,7 @@ TensorGraphOnGPU::tryCreate(const TensorOperations & operations, const ColumnsWi
         all_operations.push_back(std::move(operation));
     }
 
-    auto impl = std::make_unique<Impl>(std::move(all_operations), inputs, std::move(layouts), operations.size(), has_number_as_result);
+    auto impl = std::make_unique<Impl>(std::move(all_operations), inputs, types, std::move(layouts), operations.size(), has_number_as_result);
     const DataTypePtr result_type = impl->function.getReturnTypeImpl(types);
     impl->result = impl->function.hasNumberAsResult()
         ? std::make_shared<const TensorLayout>(result_type->getTypeId(), VectorWithMemoryTracking<UInt64>{1})
@@ -1018,7 +1085,7 @@ private:
     static FunctionPtr getFunction(const DataTypePtr & type)
     {
         const auto shape = tryGetTensorShape(type);
-        if (shape && shape->hasUnknownSizes() && shape->element_type != TypeIndex::Int8)
+        if (shape && shape->hasUnknownSizes() && TensorLayout::isSupportedElementType(shape->element_type))
             return std::make_shared<FunctionSoftmaxOfArrays>();
         return createTensorFunction("softmax", "softmax", 1);
     }

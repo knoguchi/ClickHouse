@@ -133,13 +133,20 @@ struct TensorGraphText
     VectorWithMemoryTracking<TensorOperationInput> inputs;
 };
 
-/// Appends the operations to `text`, which has the arguments. All elements have the same type, because there are no operations that change it.
+/// Appends the operations to `text`, which has the arguments. `element_type` is the type that the graph computes with. The arguments and
+/// constants can have integers as elements: operations only move them, and `convert` makes them numbers of `element_type`.
 void formatTensorOperations(const TensorOperations & operations, TypeIndex element_type, TensorGraphText & text);
 
 /// Whether the values are tensors that Tensor Engine computes with: a (multidimensional) `FixedArray` of `Float32` or `Float64`.
 bool isTensorType(const DataTypePtr & type);
 
-/// A (multidimensional) `FixedArray` or `Array` of numbers. `Int8` is for constant matrices in a loop.
+/// The same, or a `FixedArray` of integers that a graph converts, see `TensorLayout::isConvertedElementType`.
+bool isTensorInputType(const DataTypePtr & type);
+
+/// The layout of such a type. Null for other types.
+TensorLayoutPtr tryGetTensorInputLayout(const DataTypePtr & type);
+
+/// A (multidimensional) `FixedArray` or `Array` of numbers.
 struct TensorShape
 {
     static constexpr UInt64 UNKNOWN_SIZE = std::numeric_limits<UInt64>::max();
@@ -151,7 +158,7 @@ struct TensorShape
     bool hasUnknownSizes() const { return std::ranges::contains(sizes, UNKNOWN_SIZE); }
 };
 
-/// Null if the elements are not `Float32`, `Float64` or `Int8`, if there are no dimensions, or if there are too many or too large ones.
+/// Null if the elements are not `Float32`, `Float64`, `Int8` or `UInt8`, if there are no dimensions, or if there are too many or too large ones.
 std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type);
 
 /// A `FixedArray` of the shape, or a number if there are no dimensions. All sizes must be known.

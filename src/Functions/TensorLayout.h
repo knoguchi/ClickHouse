@@ -28,10 +28,14 @@ struct TensorLayout
     /// Size of one value.
     size_t value_bytes = 0;
 
-    /// The elements can also be `Int8`, for constant matrices in graphs. Throws if they are of another type or the shape is not valid.
+    /// The elements can also be `Int8` or `UInt8`, for the inputs of graphs. Throws if they are of another type or the shape is not valid.
     TensorLayout(TypeIndex element_type_, VectorWithMemoryTracking<UInt64> shape_);
 
+    /// The types that Tensor Engine computes with.
     static bool isSupportedElementType(TypeIndex type) { return type == TypeIndex::Float32 || type == TypeIndex::Float64; }
+
+    /// The types that a graph takes and converts to the one it computes with, which has all their numbers.
+    static bool isConvertedElementType(TypeIndex type) { return type == TypeIndex::Int8 || type == TypeIndex::UInt8; }
 
     size_t getRank() const { return shape.size(); }
 

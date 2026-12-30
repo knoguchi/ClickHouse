@@ -73,6 +73,10 @@ GPUElementType uploadTypeOrThrow(const IDataType & type)
             return GPUElementType::Float32;
         if (element.isFloat64())
             return GPUElementType::Float64;
+        if (element.isUInt8())
+            return GPUElementType::UInt8;
+        if (element.isInt8())
+            return GPUElementType::Int8;
     }
 
     throw Exception(ErrorCodes::NOT_IMPLEMENTED, "Columns of {} are not supported on the GPU yet", type.getName());

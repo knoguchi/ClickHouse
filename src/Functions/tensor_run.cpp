@@ -92,7 +92,8 @@ TensorModel::TensorModel(std::string_view function_name_, std::string_view graph
     {
         const auto & weight = weights.weights[i];
         const auto & type = declared[i];
-        if (TensorEngine::getDType(weight.element_type) != type.dtype)
+        /// The blocks of `Q8_0` are bytes in the query.
+        if (TensorEngine::getElementType(type.dtype) != weight.element_type)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS, "The weight {} in function {} has elements of another type than the shared input of the graph",
                 i, function_name);
@@ -128,6 +129,7 @@ void dispatchByElementType(TypeIndex element_type, F && f)
         case TypeIndex::Float64: return f(Float64{});
         case TypeIndex::UInt32: return f(UInt32{});
         case TypeIndex::Int8: return f(Int8{});
+        case TypeIndex::UInt8: return f(UInt8{});
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
     }
 }
