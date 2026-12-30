@@ -797,7 +797,7 @@ private:
             if (it == scope.elements.end())
                 return {};
             loop->used_arrays.insert(it->second);
-            return addExpression(fmt::format("(reshape x{} 1)", it->second), {});
+            return addExpression(fmt::format("(reshape x{} 1)", it->second), {}, {.kind = LoopKind::Element, .number = static_cast<Int64>(it->second)});
         }
         if (node->type != ActionsDAG::ActionType::FUNCTION || node->column)
             return {};
@@ -842,7 +842,7 @@ private:
             const auto value = translate(array, scope);
             if (!value || value->is_mapped)
                 return {};
-            auto result = addExpression("(top_k_indices $0 1)", {value->number});
+            auto result = addExpression("(top_k_indices $0 1)", {value->number}, {.kind = LoopKind::LargestPosition});
             result.offset = 1;
             return result;
         }
@@ -886,7 +886,8 @@ private:
         }
         /// The condition is 0 or 1.
         auto result = addExpression(
-            "(gather (concat (reshape $1 1) (reshape $0 1) 0) (reshape $2 1) 0)", {branches[0]->number, branches[1]->number, *condition});
+            "(gather (concat (reshape $1 1) (reshape $0 1) 0) (reshape $2 1) 0)", {branches[0]->number, branches[1]->number, *condition},
+            {.kind = LoopKind::Choice});
         result.offset = offset.value_or(0);
         return result;
     }
@@ -923,7 +924,7 @@ private:
         const auto value = translate(tensor, scope);
         if (!value || value->is_mapped)
             return {};
-        auto result = addExpression(fmt::format("(top_k_indices $0 {})", *size), {value->number});
+        auto result = addExpression(fmt::format("(top_k_indices $0 {})", *size), {value->number}, {.kind = LoopKind::LargestPositions, .number = *size});
         result.offset = 1;
         return result;
     }
@@ -950,7 +951,7 @@ private:
         const auto tensor = translate(body->children.at(0), lambda_scope);
         if (!tensor || tensor->is_mapped)
             return {};
-        return addExpression("(gather $0 $1 0)", {tensor->number, numbers->number});
+        return addExpression("(gather $0 $1 0)", {tensor->number, numbers->number}, {.kind = LoopKind::Selection});
     }
 
     static std::optional<Int64> tryGetInteger(const Node * node, const Scope & scope)
@@ -1030,14 +1031,17 @@ private:
         if (operation.indices.empty())
             return {};
         const auto set = addOperation(std::move(operation), /*is_mapped=*/ false);
-        return addExpression("(contains $0 (reshape $1 1))", {set.number, number->number}).number;
+        return addExpression("(contains $0 (reshape $1 1))", {set.number, number->number}, {.kind = LoopKind::Contains}).number;
     }
 
-    Value addExpression(String expression, VectorWithMemoryTracking<size_t> operands)
+    using LoopKind = TensorLoopExpression::Kind;
+
+    Value addExpression(String expression, VectorWithMemoryTracking<size_t> operands, TensorLoopExpression loop_expression)
     {
         TensorOperation operation;
         operation.expression = std::move(expression);
         operation.operands = std::move(operands);
+        operation.loop_expression = std::move(loop_expression);
         return addOperation(std::move(operation), /*is_mapped=*/ false);
     }
 
@@ -1070,14 +1074,15 @@ private:
         {
             if (!isInteger(appended->result_type))
                 return {};
-            rows = addExpression("(reshape $0 1)", {value->number});
+            rows = addExpression("(reshape $0 1)", {value->number}, {.kind = LoopKind::Rows, .number = 1});
         }
         else if (is_element)
         {
             const auto & shape = isTensorType(element_data_type) ? tryGetTensorLayout(element_data_type)->shape : VectorWithMemoryTracking<UInt64>{};
             if (shape.empty() ? getRank(appended->result_type) != 0 : !isSameShape(appended->result_type, element_data_type))
                 return {};
-            rows = addExpression(fmt::format("(reshape $0 1 {})", fmt::join(shape, " ")), {value->number});
+            rows = addExpression(
+                fmt::format("(reshape $0 1 {})", fmt::join(shape, " ")), {value->number}, {.kind = LoopKind::Rows, .number = 1, .shape = shape});
         }
         else
         {
@@ -1085,11 +1090,13 @@ private:
             if (!isTensorType(appended->result_type) || !isSameShape(appended->result_type, type))
                 return {};
             /// An operand could not be an output of the graph.
+            const auto shape = tryGetTensorLayout(appended->result_type)->shape;
             rows = addExpression(
-                fmt::format("(reshape $0 {})", fmt::join(tryGetTensorLayout(appended->result_type)->shape, " ")), {value->number});
+                fmt::format("(reshape $0 {})", fmt::join(shape, " ")), {value->number},
+                {.kind = LoopKind::Rows, .number = static_cast<Int64>(shape[0]), .shape = {shape.begin() + 1, shape.end()}});
         }
 
-        auto result = addExpression("(concat $0 $1 0)", {state->number, rows.number});
+        auto result = addExpression("(concat $0 $1 0)", {state->number, rows.number}, {.kind = LoopKind::Append});
         result.grown_state = state_number;
         result.appended = rows.number;
         result.offset = value->offset;
@@ -1130,14 +1137,15 @@ private:
             if (!is_array || begin < 0)
                 return {};
             return addExpression(
-                fmt::format("(reshape (slice $0 0 (add (size $1 0) {}) 1) {})", begin, shape), {tensor->number, state->number});
+                fmt::format("(reshape (slice $0 0 (add (size $1 0) {}) 1) {})", begin, shape), {tensor->number, state->number},
+                {.kind = LoopKind::RowAtLength, .number = begin});
         }
 
         const auto number = translateNumbers(node.children[1], scope);
         /// Positions are from 1 in the query, and from 0 in the graph.
         if (!number || number->grown_state || number->offset != 1)
             return {};
-        return addExpression(fmt::format("(reshape (gather $0 (reshape $1 1) 0) {})", shape), {tensor->number, number->number});
+        return addExpression(fmt::format("(reshape (gather $0 (reshape $1 1) 0) {})", shape), {tensor->number, number->number}, {.kind = LoopKind::Row});
     }
 
     std::optional<Value> translate(const Node * node, Scope & scope)
@@ -1204,7 +1212,7 @@ private:
         if (is_cast && isInt8Tensor(node.children.at(0)->result_type) && isSameShape(node.children[0]->result_type, node.result_type, /*same_type=*/ false))
         {
             const auto operand = translate(node.children[0], scope);
-            return operand ? std::optional(addExpression("(dequantize $0)", {operand->number})) : std::nullopt;
+            return operand ? std::optional(addExpression("(dequantize $0)", {operand->number}, {.kind = LoopKind::Dequantize})) : std::nullopt;
         }
 
         const bool is_softmax = name == "softmax";

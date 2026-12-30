@@ -8,6 +8,7 @@
 #include <Core/ColumnsWithTypeAndName.h>
 #include <Core/Types.h>
 #include <DataTypes/IDataType.h>
+#include <Functions/EinsumSpec.h>
 #include <Common/VectorWithMemoryTracking.h>
 
 #include <boost/noncopyable.hpp>
@@ -41,6 +42,40 @@ struct TensorConstant
     TensorLayoutPtr layout;
 };
 
+/// What the `expression` of an operation in a loop computes, so that it can also be computed for several steps at once.
+struct TensorLoopExpression
+{
+    enum class Kind : uint8_t
+    {
+        /// The element of the array with the number `number` for the current step.
+        Element,
+        /// The row of the first operand with the position in the second one.
+        Row,
+        /// The row of the first operand with the position `number` plus the size of the second one, an array.
+        RowAtLength,
+        /// The position of the largest element.
+        LargestPosition,
+        /// The positions of the `number` largest elements.
+        LargestPositions,
+        /// The rows of the first operand with the positions in the second one.
+        Selection,
+        /// `number` rows to append to an array. `shape` is the one of a row.
+        Rows,
+        /// The first operand, an array, and after it the rows in the second one.
+        Append,
+        /// The first operand if the third one, which is 0 or 1, is 1, and otherwise the second one.
+        Choice,
+        /// Whether the first operand, a list of numbers, has the second one.
+        Contains,
+        /// `Int8` converted to the type of the elements.
+        Dequantize,
+    };
+
+    Kind kind;
+    Int64 number = 0;
+    VectorWithMemoryTracking<UInt64> shape = {};
+};
+
 /// An operation in a graph of Tensor Engine.
 struct TensorOperation
 {
@@ -56,6 +91,7 @@ struct TensorOperation
     std::optional<TensorConstant> constant = std::nullopt;
     /// If it is not empty, the result is this expression in the text format of Tensor Engine, with `$0`, `$1`, ... for the operands.
     String expression = {};
+    std::optional<TensorLoopExpression> loop_expression = std::nullopt;
     /// If it is not empty, the result is this shared input of `UInt32`.
     VectorWithMemoryTracking<UInt32> indices = {};
     /// If it is set, the result is the state of a loop with this number, see `TensorLoop`.
@@ -120,6 +156,15 @@ std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type);
 std::optional<TensorOperation>
 tryGetTensorOperation(
     const String & function_name, const ColumnsWithTypeAndName & arguments, const DataTypePtr & result_type, bool allow_arrays = false);
+
+const EinsumSpec & getEinsumSpec(const TensorOperation & operation);
+
+/// The same `einsum`, without operands, with one more index at the front of the tensors for which `has_steps` is true, and of the result.
+/// Its size is not known. `sizes` can tell more sizes of the indices than the types of the tensors. Null if Tensor Engine does not support it.
+std::optional<TensorOperation>
+addStepsToEinsum(const TensorOperation & operation, const VectorWithMemoryTracking<bool> & has_steps, EinsumSpec::Indices sizes);
+
+const EinsumSpec::Indices & getEinsumSizes(const TensorOperation & operation);
 
 /// The operation for a function of numbers that can be computed for all elements of tensors at once, or an empty string.
 std::string_view tryGetElementwiseTensorOperation(std::string_view function_name);

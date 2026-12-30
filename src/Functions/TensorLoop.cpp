@@ -14,6 +14,7 @@
 #include <Functions/IFunction.h>
 #include <Functions/TensorArgument.h>
 #include <Functions/TensorEngine.h>
+#include <Functions/TensorLoopBatches.h>
 #include <Functions/TensorModel.h>
 #include <Interpreters/Context.h>
 #include <Interpreters/TensorWeightCache.h>
@@ -30,6 +31,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <utility>
 
 
@@ -50,6 +52,15 @@ namespace
 constexpr auto function_name = "tensorLoop";
 
 using State = TensorLoop::State;
+
+/// The numbers of steps of the first iterations are the sizes of these states. Every iteration passes them to the previous state.
+/// The last one has the size 1, so all other iterations have one step.
+constexpr size_t num_batch_states = 32;
+
+/// The memory for the values of one iteration is proportional to the number of its steps. On the CPU, the matrices that every step
+/// selects for itself have to stay in the cache: with 8 steps at once, a mixture of experts is slower than with one.
+constexpr size_t max_batch_steps_on_gpu = 64;
+constexpr size_t max_batch_steps_on_cpu = 4;
 
 /// The graph with the constant tensors. The blocks of a query share it, so that the tensors are copied to the GPU once.
 struct LoadedLoop
@@ -135,6 +146,7 @@ public:
             inputs.emplace_back(type->createColumn()->cloneResized(num_rows), type, "position");
         }
 
+        const size_t first_elements = inputs.size() - loop.used_arrays.size() - (loop.used_arrays.empty() ? 0 : 1);
         const ColumnPtr accumulator = materialize(arguments.back().column);
         const auto * tuple = typeid_cast<const ColumnTuple *>(accumulator.get());
         if (!tuple || tuple->tupleSize() != loop.states.size())
@@ -153,7 +165,8 @@ public:
             const auto & state = loop.states[i];
             output_types.push_back(state.kind == State::Kind::Array ? state.type : make_intrusive<DataTypeArray>(state.type));
         }
-        const auto outputs = runTensorModel(getModel().getModel(), inputs, 1, output_types, num_rows);
+        const bool has_batches = addBatches(inputs, first_elements, initial);
+        const auto outputs = runTensorModel(getModel(has_batches).getModel(), inputs, 1, output_types, num_rows);
 
         Columns results = initial;
         for (size_t i = 0; i < collected.size(); ++i)
@@ -257,6 +270,126 @@ private:
         return ColumnArray::create(std::move(data), std::move(result_offsets));
     }
 
+    static std::span<const UInt32> getElements(const IColumn & column, size_t row)
+    {
+        if (const auto * fixed_array = typeid_cast<const ColumnFixedArray *>(&column))
+        {
+            const size_t size = fixed_array->getArraySize();
+            return {assert_cast<const ColumnUInt32 &>(fixed_array->getData()).getData().data() + row * size, size};
+        }
+        const auto & array = assert_cast<const ColumnArray &>(column);
+        const size_t begin = array.getOffsets()[static_cast<ssize_t>(row) - 1];
+        return {assert_cast<const ColumnUInt32 &>(array.getData()).getData().data() + begin, array.getOffsets()[row] - begin};
+    }
+
+    const TensorLoopBatches * getBatches() const
+    {
+        const std::lock_guard lock(mutex);
+        if (!are_batches_checked)
+        {
+            batches = tryBatchTensorLoop(operations, loop, argument_types);
+            are_batches_checked = true;
+        }
+        return batches ? &*batches : nullptr;
+    }
+
+    /// If one iteration can compute several steps, replaces the number of steps and adds the inputs that divide the steps into iterations.
+    bool addBatches(ColumnsWithTypeAndName & inputs, size_t first_elements, const Columns & initial) const
+    {
+        const auto & steps = assert_cast<const ColumnUInt32 &>(*inputs[0].column).getData();
+        const size_t num_rows = steps.size();
+        if (loop.used_arrays.empty() || std::ranges::max(steps) < 2)
+            return false;
+        const auto * loop_batches = getBatches();
+        if (!loop_batches)
+            return false;
+
+        const size_t max_batch_steps = TensorEngine::uses_gpu ? max_batch_steps_on_gpu : max_batch_steps_on_cpu;
+        auto iterations = ColumnUInt32::create();
+        VectorWithMemoryTracking<ColumnUInt32::MutablePtr> positions;
+        for (size_t i = 0; i < loop_batches->choices.size(); ++i)
+            positions.push_back(ColumnUInt32::create());
+        auto step_offsets = ColumnArray::ColumnOffsets::create();
+        VectorWithMemoryTracking<ColumnArray::ColumnOffsets::MutablePtr> size_offsets;
+        for (size_t i = 0; i < num_batch_states; ++i)
+            size_offsets.push_back(ColumnArray::ColumnOffsets::create());
+        VectorWithMemoryTracking<size_t> max_sizes;
+        VectorWithMemoryTracking<std::span<const UInt32>> elements(num_arrays);
+        for (size_t row = 0; row < num_rows; ++row)
+        {
+            size_t input = first_elements;
+            for (size_t i : loop.used_arrays)
+                elements[i] = getElements(*inputs[input++].column, row);
+            const auto sizes = loop_batches->divideSteps(elements, steps[row], num_batch_states - 1, max_batch_steps);
+            iterations->insertValue(static_cast<UInt32>(sizes.size()));
+            max_sizes.push_back(sizes.empty() ? 1 : std::ranges::max(sizes));
+            for (size_t i = 0; i < num_batch_states; ++i)
+            {
+                auto & offsets = size_offsets[i]->getData();
+                offsets.push_back(offsets[static_cast<ssize_t>(row) - 1] + (i < sizes.size() ? sizes[i] : 1));
+            }
+            for (size_t i = 0; i < positions.size(); ++i)
+            {
+                const auto choice = TensorLoopBatches::getPositions(loop_batches->choices[i], elements, sizes);
+                positions[i]->getData().insert(choice.begin(), choice.end());
+            }
+            step_offsets->insertValue(positions.empty() ? 0 : positions[0]->size());
+        }
+        if (std::ranges::max(max_sizes) == 1)
+            return false;
+
+        const auto numbers_type = make_intrusive<DataTypeArray>(make_intrusive<DataTypeUInt32>());
+        for (auto & offsets : size_offsets)
+        {
+            const size_t size = offsets->getData().back();
+            inputs.emplace_back(ColumnArray::create(ColumnUInt32::create(size, 0), std::move(offsets)), numbers_type, "batch");
+        }
+        const ColumnPtr shared_step_offsets = std::move(step_offsets);
+        for (auto & choice : positions)
+            inputs.emplace_back(ColumnArray::create(ColumnPtr(std::move(choice)), shared_step_offsets), numbers_type, "choice");
+        if (loop_batches->uses_causal_mask)
+        {
+            VectorWithMemoryTracking<size_t> max_lengths;
+            for (size_t row = 0; row < num_rows; ++row)
+            {
+                size_t length = 0;
+                for (size_t i = 0; i < loop.states.size(); ++i)
+                    if (loop.states[i].kind == State::Kind::Array)
+                        length = std::max<size_t>(length, assert_cast<const ColumnArray &>(*initial[i]).getOffsets()[row]
+                            - assert_cast<const ColumnArray &>(*initial[i]).getOffsets()[static_cast<ssize_t>(row) - 1]);
+                max_lengths.push_back(length + steps[row]);
+            }
+            const auto type = make_intrusive<DataTypeArray>(make_intrusive<DataTypeArray>(getElementDataType()));
+            inputs.emplace_back(
+                loop.element_type == TypeIndex::Float32 ? getCausalMask<Float32>(max_sizes, max_lengths) : getCausalMask<Float64>(max_sizes, max_lengths),
+                type, "causal");
+        }
+        inputs[0].column = std::move(iterations);
+        return true;
+    }
+
+    /// For every row, a matrix of `size` rows and `max_length + size` columns, where the row `i` has 0 in the first `max_length + i + 1`
+    /// columns, and negative infinity after them. If an array has `length` rows before an iteration of `size` steps, the columns from
+    /// `max_length - length` on tell for each of these steps which rows it has already.
+    template <typename T>
+    static ColumnPtr getCausalMask(const VectorWithMemoryTracking<size_t> & sizes, const VectorWithMemoryTracking<size_t> & max_lengths)
+    {
+        auto data = ColumnVector<T>::create();
+        auto inner_offsets = ColumnArray::ColumnOffsets::create();
+        auto offsets = ColumnArray::ColumnOffsets::create();
+        for (size_t row = 0; row < sizes.size(); ++row)
+        {
+            for (size_t i = 0; i < sizes[row]; ++i)
+            {
+                data->getData().resize_fill(data->size() + max_lengths[row] + i + 1, 0);
+                data->getData().resize_fill(data->size() + sizes[row] - i - 1, -std::numeric_limits<T>::infinity());
+                inner_offsets->insertValue(data->size());
+            }
+            offsets->insertValue(inner_offsets->size());
+        }
+        return ColumnArray::create(ColumnPtr(ColumnArray::create(std::move(data), std::move(inner_offsets))), ColumnPtr(std::move(offsets)));
+    }
+
     using LoadedLoopPtr = std::shared_ptr<const LoadedLoop>;
 
     /// On a GPU, the model stays with the largest tensor that a scalar subquery got from the cache, so that the next query does not copy
@@ -337,11 +470,15 @@ private:
         return result;
     }
 
-    const LoadedLoop & getModel() const
+    /// With several steps in an iteration, see `TensorLoopBatches`, or with one.
+    const LoadedLoop & getModel(bool has_batches) const
     {
         const std::lock_guard lock(mutex);
+        auto & loaded = has_batches ? loaded_with_batches : loaded_with_steps;
         if (loaded)
             return *loaded;
+        const auto & graph_loop = has_batches ? batches->loop : loop;
+        const auto & graph_operations = has_batches ? batches->operations : operations;
 
         TensorWeights weights;
         const auto add_tensor = [&](const ColumnPtr & column, size_t index, const TensorLayoutPtr & layout)
@@ -373,11 +510,12 @@ private:
             text.values.emplace_back();
 
         /// The number of steps before the current one is the size of the state `position`.
+        const std::string_view batch_size = has_batches ? "(size batch0 0)" : "1";
         String states;
         for (size_t i : loop.used_arrays)
         {
             text.declarations += fmt::format("(per_row a{} UInt32)", i);
-            text.bindings += fmt::format("(x{} (slice a{} 0 (size position 0) 1))", i, i);
+            text.bindings += fmt::format("(x{} (slice a{} 0 (size position 0) {}))", i, i, batch_size);
         }
         if (!loop.used_arrays.empty())
         {
@@ -392,8 +530,23 @@ private:
             text.declarations += fmt::format("(per_row i{} {})", i, has_numbers ? std::string_view("UInt32") : element_type_name);
             states += fmt::format("(s{} i{})", i, i);
         }
+        String next = loop.used_arrays.empty() ? "" : " next_position";
+        String next_batches;
+        if (has_batches)
+        {
+            for (size_t i = 0; i < num_batch_states; ++i)
+            {
+                text.declarations += fmt::format("(per_row b{} UInt32)", i);
+                states += fmt::format("(batch{} b{})", i, i);
+                next_batches += fmt::format(" batch{}", std::min(i + 1, num_batch_states - 1));
+            }
+            for (size_t i = 0; i < batches->choices.size(); ++i)
+                text.declarations += fmt::format("(per_row choice{} UInt32)", i);
+            if (batches->uses_causal_mask)
+                text.declarations += fmt::format("(per_row causal {})", element_type_name);
+        }
 
-        formatTensorOperations(operations, loop.element_type, text);
+        formatTensorOperations(graph_operations, loop.element_type, text);
         for (const auto & input : text.inputs)
         {
             if (input.constant)
@@ -408,13 +561,13 @@ private:
             weights.columns.push_back(std::move(indices));
         }
 
-        String next = loop.used_arrays.empty() ? "" : " next_position";
-        for (const auto & state : loop.states)
+        for (const auto & state : graph_loop.states)
             next += " " + text.values.at(state.next);
+        next += next_batches;
         String outputs;
         for (size_t i : collected)
         {
-            const auto & state = loop.states[i];
+            const auto & state = graph_loop.states[i];
             if (state.kind == State::Kind::Array)
                 outputs += " " + text.values.at(state.appended);
             else if (state.kind == State::Kind::Number)
@@ -422,7 +575,7 @@ private:
             else
                 outputs += fmt::format(" (reshape {} 1 {})", text.values.at(state.next), fmt::join(tryGetTensorLayout(state.type)->shape, " "));
         }
-        const String until = loop.until ? fmt::format("(until {})", text.values.at(*loop.until)) : "";
+        const String until = graph_loop.until ? fmt::format("(until {})", text.values.at(*graph_loop.until)) : "";
         const String graph = fmt::format(
             "(graph {} (loop steps ({}) (let* ({}) (next{}) {} (collect{}))))", text.declarations, states, text.bindings, next, until, outputs);
         LOG_TRACE(getLogger("TensorEngine"), "The graph of arrayFold: {}", graph);
@@ -443,7 +596,10 @@ private:
     VectorWithMemoryTracking<size_t> collected;
 
     mutable std::mutex mutex;
-    mutable std::shared_ptr<const LoadedLoop> loaded;
+    mutable bool are_batches_checked = false;
+    mutable std::optional<TensorLoopBatches> batches;
+    mutable std::shared_ptr<const LoadedLoop> loaded_with_steps;
+    mutable std::shared_ptr<const LoadedLoop> loaded_with_batches;
 };
 
 class ExecutableFunctionTensorLoop final : public IExecutableFunction

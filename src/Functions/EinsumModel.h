@@ -10,6 +10,8 @@
 
 #include <boost/noncopyable.hpp>
 
+#include <optional>
+
 struct te_model;
 
 namespace DB
@@ -40,6 +42,8 @@ struct EinsumGraphOptions
     VectorWithMemoryTracking<bool> is_int8;
     /// Multiply by every matrix of the second tensor, as in `i,eij->ej`, on its own, so that the tensor is not transposed.
     bool broadcast_batch = false;
+    /// An index of an unknown size that is known to be the same in all tensors, so it can be one of the indices of both tensors and the result.
+    std::optional<size_t> aligned_index = std::nullopt;
 };
 
 /// Whether Tensor Engine supports the number of dimensions. All `sizes` must be positive or unknown.

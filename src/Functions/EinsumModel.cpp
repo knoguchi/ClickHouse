@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <ranges>
 
 namespace DB
 {
@@ -82,8 +83,8 @@ public:
         bool is_int8 = false;
     };
 
-    GraphWriter(const Indices & sizes_, const String & prefix_, bool broadcast_batch_)
-        : sizes(sizes_), prefix(prefix_), broadcast_batch(broadcast_batch_)
+    GraphWriter(const Indices & sizes_, const String & prefix_, const EinsumGraphOptions & options)
+        : sizes(sizes_), prefix(prefix_), broadcast_batch(options.broadcast_batch), aligned_index(options.aligned_index)
     {
     }
 
@@ -106,12 +107,8 @@ public:
     String arrange(const Value & value, const VectorWithMemoryTracking<Indices> & groups)
     {
         Indices order;
-        Indices shape;
         for (const auto & group : groups)
-        {
             order.insert(order.end(), group.begin(), group.end());
-            shape.push_back(productOf(group, sizes));
-        }
 
         String name = value.name;
         if (order != value.indices)
@@ -121,26 +118,36 @@ public:
                 permutation.push_back(std::find(value.indices.begin(), value.indices.end(), index) - value.indices.begin());
             name = bind(fmt::format("(transpose {} {})", name, fmt::join(permutation, " ")));
         }
-        if (shape != shapeOf(order))
-            name = reshape(name, shape);
+        if (shapeOf(groups) != shapeOf(order))
+            name = reshape(name, separate(order), groups);
         return name;
     }
 
-    /// Tensor Engine infers one unknown size.
-    String reshape(const String & name, const Indices & shape)
+    /// The value has a dimension for each group of indices. Tensor Engine infers one unknown size, and can keep a dimension of the value.
+    String reshape(const String & name, const VectorWithMemoryTracking<Indices> & from, const VectorWithMemoryTracking<Indices> & to)
     {
-        if (std::ranges::count(shape, EinsumSpec::UNKNOWN_SIZE) > 1)
-            is_supported = false;
         String dimensions;
-        for (size_t size : shape)
-            dimensions += size == EinsumSpec::UNKNOWN_SIZE ? String(" _") : fmt::format(" {}", size);
+        size_t num_inferred = 0;
+        for (const auto & group : to)
+        {
+            if (const size_t size = productOf(group, sizes); size != EinsumSpec::UNKNOWN_SIZE)
+                dimensions += fmt::format(" {}", size);
+            else if (const auto it = std::ranges::find(from, group); it != from.end())
+                dimensions += fmt::format(" (size {})", it - from.begin());
+            else
+            {
+                dimensions += " _";
+                ++num_inferred;
+            }
+        }
+        is_supported &= num_inferred <= 1;
         return bind(fmt::format("(reshape {}{})", name, dimensions));
     }
 
-    /// Gives a dimension to each of `indices`.
-    Value split(const String & name, Indices indices)
+    /// Gives a dimension to each of `indices`. The value has one for each of `groups`.
+    Value split(const String & name, const VectorWithMemoryTracking<Indices> & groups, Indices indices)
     {
-        String value = reshape(name, shapeOf(indices));
+        String value = reshape(name, groups, separate(indices));
         return {std::move(value), std::move(indices)};
     }
 
@@ -156,7 +163,7 @@ public:
             return value;
         is_supported &= !value.is_int8;
         const String sums = bind(fmt::format("(reduce_sum {} 1)", arrange(value, {kept, summed})));
-        return split(sums, std::move(kept));
+        return split(sums, {kept}, kept);
     }
 
     Value multiply(Value a, Value b, const Indices & needed)
@@ -182,13 +189,12 @@ public:
                 columns.push_back(index);
 
         /// Tensor Engine would repeat a dimension of the size 1, while different sizes are an error here.
-        if (productOf(batch, sizes) == EinsumSpec::UNKNOWN_SIZE)
-            is_supported = false;
+        is_supported &= std::ranges::all_of(batch, [&](size_t index) { return sizes[index] != EinsumSpec::UNKNOWN_SIZE || index == aligned_index; });
 
         String product;
-        Indices product_shape;
+        VectorWithMemoryTracking<Indices> product_groups;
         if (!batch.empty())
-            product_shape.push_back(productOf(batch, sizes));
+            product_groups.push_back(batch);
         if (summed.empty())
         {
             is_supported &= !a.is_int8 && !b.is_int8;
@@ -203,16 +209,16 @@ public:
             {
                 a_groups.push_back(rows);
                 b_groups.emplace_back();
-                product_shape.push_back(productOf(rows, sizes));
+                product_groups.push_back(rows);
             }
             if (!columns.empty())
             {
                 a_groups.emplace_back();
                 b_groups.push_back(columns);
-                product_shape.push_back(productOf(columns, sizes));
+                product_groups.push_back(columns);
             }
-            if (product_shape.empty())
-                product_shape.push_back(1);
+            if (product_groups.empty())
+                product_groups.emplace_back();
             const String lhs = arrange(a, a_groups);
             product = bind(fmt::format("(mul {} {})", lhs, arrange(b, b_groups)));
         }
@@ -229,18 +235,27 @@ public:
 
             /// The indices of the matrices that `b` consists of.
             Indices repeated;
-            if (broadcast_batch && batch.empty())
-                for (size_t i = 0; i < b.indices.size() && contains(columns, b.indices[i]); ++i)
+            if (broadcast_batch && std::ranges::equal(batch, b.indices | std::views::take(batch.size())))
+                for (size_t i = batch.size(); i < b.indices.size() && contains(columns, b.indices[i]); ++i)
                     repeated.push_back(b.indices[i]);
             if (!repeated.empty() && repeated.size() < columns.size())
             {
                 std::erase_if(columns, [&](size_t index) { return contains(repeated, index); });
-                const String lhs = arrange(a, {{}, rows, summed});
-                product = bind(fmt::format("(matmul {} {})", lhs, arrangeMatrix(b, {repeated, summed, columns})));
-                Indices result = repeated;
+                VectorWithMemoryTracking<Indices> a_groups{{}, rows, summed};
+                VectorWithMemoryTracking<Indices> b_groups{repeated, summed, columns};
+                product_groups.insert(product_groups.end(), {repeated, rows, columns});
+                if (!batch.empty())
+                {
+                    a_groups.insert(a_groups.begin(), batch);
+                    b_groups.insert(b_groups.begin(), batch);
+                }
+                const String lhs = arrange(a, a_groups);
+                product = bind(fmt::format("(matmul {} {})", lhs, arrangeMatrix(b, b_groups)));
+                Indices result = batch;
+                result.insert(result.end(), repeated.begin(), repeated.end());
                 result.insert(result.end(), rows.begin(), rows.end());
                 result.insert(result.end(), columns.begin(), columns.end());
-                return split(product, std::move(result));
+                return split(product, product_groups, std::move(result));
             }
 
             VectorWithMemoryTracking<Indices> a_groups{summed};
@@ -248,9 +263,9 @@ public:
             if (!rows.empty() || !batch.empty())
             {
                 a_groups.insert(a_groups.begin(), rows);
-                product_shape.push_back(productOf(rows, sizes));
+                product_groups.push_back(rows);
             }
-            product_shape.push_back(productOf(columns, sizes));
+            product_groups.push_back(columns);
             if (!batch.empty())
             {
                 a_groups.insert(a_groups.begin(), batch);
@@ -263,9 +278,9 @@ public:
         Indices result = batch;
         result.insert(result.end(), rows.begin(), rows.end());
         result.insert(result.end(), columns.begin(), columns.end());
-        if (product_shape == shapeOf(result))
+        if (shapeOf(product_groups) == shapeOf(result))
             return {product, std::move(result)};
-        return split(product, std::move(result));
+        return split(product, product_groups, std::move(result));
     }
 
     /// The dimensions of a value with `indices`.
@@ -279,6 +294,25 @@ public:
         return shape;
     }
 
+    Indices shapeOf(const VectorWithMemoryTracking<Indices> & groups) const
+    {
+        Indices shape;
+        for (const auto & group : groups)
+            shape.push_back(productOf(group, sizes));
+        return shape;
+    }
+
+    /// A group for each index.
+    static VectorWithMemoryTracking<Indices> separate(const Indices & indices)
+    {
+        VectorWithMemoryTracking<Indices> groups;
+        for (size_t index : indices)
+            groups.push_back({index});
+        if (groups.empty())
+            groups.emplace_back();
+        return groups;
+    }
+
     const String & getBindings() const { return bindings; }
     bool isSupported() const { return is_supported; }
 
@@ -286,6 +320,7 @@ private:
     const Indices & sizes;
     const String & prefix;
     const bool broadcast_batch;
+    const std::optional<size_t> aligned_index;
     String bindings;
     size_t num_bindings = 0;
     bool is_supported = true;
@@ -328,7 +363,7 @@ EinsumGraph makeEinsumGraph(
     const EinsumGraphOptions & options)
 {
     EinsumGraph graph;
-    GraphWriter writer(sizes, prefix, options.broadcast_batch);
+    GraphWriter writer(sizes, prefix, options);
     const auto is_int8 = [&](size_t input) { return !options.is_int8.empty() && options.is_int8[input]; };
     VectorWithMemoryTracking<GraphWriter::Value> values;
 
@@ -362,7 +397,7 @@ EinsumGraph makeEinsumGraph(
         }
         const String name = fmt::format("{}d{}", prefix, i);
         values.push_back(writer.split(
-            writer.bind(fmt::format("(gather (reshape {} {}) {} 0)", input_names[i], productOf(indices, sizes), name)), unique));
+            writer.bind(fmt::format("(gather (reshape {} {}) {} 0)", input_names[i], productOf(indices, sizes), name)), {unique}, unique));
         graph.diagonals.push_back({name, std::move(positions)});
     }
 

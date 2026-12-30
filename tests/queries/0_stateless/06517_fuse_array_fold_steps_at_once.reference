@@ -1,0 +1,20 @@
+The same results as without the loop, except for rounding
+prompt	7	1195	0
+tokens only	7	132	0
+until a token	7	943	0
+until a token that is always there	7	187	0
+result of each token	7	1195	0
+chosen matrices	7	511	0
+previous token	7	1195	0
+sum of the steps	7	160	0
+not a softmax	7	1195	0
+Whether an iteration can compute several steps
+batches	1	chosen matrices
+batches	1	prompt
+batches	1	result of each token
+batches	1	tokens only
+batches	1	until a token
+steps	1	not a softmax
+steps	1	previous token
+steps	1	sum of the steps
+steps	1	until a token that is always there

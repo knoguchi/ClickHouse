@@ -1,0 +1,85 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+-- One iteration of the loop for `arrayFold` computes all tokens of a prompt, if they do not depend on each other's results.
+
+SET allow_experimental_fixed_array_type = 1;
+
+DROP TABLE IF EXISTS prompts;
+CREATE TABLE prompts (id UInt32, given Array(UInt32), following Array(UInt32), keys Array(FixedArray(2, 4, Float32)), out Array(UInt32)) ENGINE = Memory;
+-- 9 means that the token is not given. The last prompt needs more than one iteration. The arrays in the first states have different sizes.
+INSERT INTO prompts
+WITH [1, 2, 5, 0, 13, 70][number + 1] AS size, arrayMap(i -> (i * i + number) % 6, range(size)) AS prompt
+SELECT number, arrayConcat(prompt, [9, 9, 9, 9]), arrayPushBack(arrayPopFront(arrayConcat(prompt, [9, 9, 9, 9])), 9),
+    arrayMap(t -> arrayMap(h -> arrayMap(x -> sin(number + t * 4 + h + x), range(4)), range(2)), range(number % 3)), range(number % 3)
+FROM numbers(6);
+-- Given tokens after generated ones.
+INSERT INTO prompts SELECT 6, [1, 2, 3, 9, 9, 4, 5, 0, 9, 1, 9], [2, 3, 9, 9, 4, 5, 0, 9, 1, 9, 9], [], [];
+
+{% set constants = "WITH arrayMap(t -> arrayMap(x -> sin(t * t + x * 3), range(4)), range(6))::FixedArray(6, 4, Float32) AS emb,
+    arrayMap(t -> arrayMap(x -> cos(t * 2 + x), range(4)), range(100))::FixedArray(100, 4, Float32) AS pos,
+    arrayMap(t -> arrayMap(x -> cos(t * 5 + x * t), range(4)), range(6))::FixedArray(6, 4, Float32) AS w,
+    arrayMap(h -> arrayMap(x -> arrayMap(y -> sin(h * 7 + x * 2 + y * y), range(4)), range(4)), range(2))::FixedArray(2, 4, 4, Float32) AS heads,
+    arrayMap(e -> arrayMap(x -> arrayMap(y -> cos(e * 3 + x + y * e), range(4)), range(4)), range(5))::FixedArray(5, 4, 4, Float32) AS experts,
+    arrayMap(e -> arrayMap(x -> sin(e * e + x), range(4)), range(5))::FixedArray(5, 4, Float32) AS router" -%}
+
+{% set token = "if(given = 9, s.1, given)::UInt32" -%}
+{% set best = "(indexOf(l, arrayMax(l)) - 1)::UInt32" -%}
+{% set x = "(emb[" ~ token ~ " + 1] + pos[length(s.2) + 1])" -%}
+{% set keys = "arrayPushBack(s.2, einsum('i,hij->hj', " ~ x ~ ", heads))::Array(FixedArray(2, 4, Float32))" -%}
+{% set attention = "einsum('ht,thi->i', softmax(einsum('i,thi->ht', " ~ x ~ ", " ~ keys ~ ")), " ~ keys ~ ")" -%}
+{% set logits = "einsum('vi,i->v', w, " ~ attention ~ " + " ~ x ~ ") AS l" -%}
+
+{% macro fold(next, second=keys, stop="", start="(1::UInt32, keys, out)") -%}
+arrayFold((s, given, following) -> {{ stop }}({{ next }}, {{ second }}, arrayPushBack(s.3, {{ token }})::Array(UInt32)){{ ")" if stop }}, given, following, {{ start }})
+{%- endmacro -%}
+
+{% set next = "if(following = 9, (indexOf(" ~ logits ~ ", arrayMax(l)) - 1)::UInt32, 1::UInt32)" -%}
+{% set chosen = "arrayTopK((e, p) -> p, 2, range(1, 6), einsum('i,ei->e', " ~ x ~ ", router) AS q)::FixedArray(2, UInt32) AS chosen" -%}
+{% set experts = "einsum('c,co->o', softmax(arrayMap(c -> q[c], " ~ chosen ~ ")), einsum('i,cio->co', " ~ x ~ ", arrayMap(c -> experts[c], chosen)))" -%}
+{% set queries = [
+    ("prompt", fold(next), "batches"),
+    ("tokens only", fold(next) ~ ".3", "batches"),
+    ("until a token", fold(next, stop="if(has([2, 5]::Array(UInt32), s.1), s, "), "batches"),
+    ("until a token that is always there", fold("if(following = 9, 3::UInt32, 1::UInt32)", stop="if(s.1 = 1, s, ", start="(0::UInt32, keys, out)"), "steps"),
+    ("result of each token", fold("(indexOf(" ~ logits ~ ", arrayMax(l)) - 1)::UInt32"), "batches"),
+    ("chosen matrices", "arrayFold((s, given, following) -> (if(following = 9, (indexOf(einsum('vi,i->v', w, " ~ experts ~ ") AS l, arrayMax(l)) - 1)::UInt32, 1::UInt32), arrayPushBack(s.2, " ~ experts ~ ")::Array(FixedArray(4, Float32))), given, following, (1::UInt32, []::Array(FixedArray(4, Float32))))", "batches"),
+    ("previous token", fold("(s.1 + given)::UInt32"), "steps"),
+    ("sum of the steps", "arrayFold((s, given, following) -> (s.1 + emb[" ~ "least(given, 5)::UInt32" ~ " + 1], " ~ "arrayPushBack(s.2, given)::Array(UInt32)), given, following, (emb[1], out))", "steps"),
+    ("not a softmax", fold("if(following = 9, 2::UInt32, 1::UInt32)", second="arrayPushBack(s.2, einsum('i,thi->hi', " ~ x ~ ", " ~ keys ~ "))::Array(FixedArray(2, 4, Float32))"), "steps"),
+] -%}
+
+SELECT 'The same results as without the loop, except for rounding';
+{% for name, query, kind in queries -%}
+SELECT '{{ name }}', count(), sum(length(numbers[1])), countIf(length(numbers) != 2 OR length(numbers[1]) != length(numbers[2]) OR arrayExists((x, y) -> NOT abs(x - y) < 1e-3, numbers[1], numbers[2]))
+FROM
+(
+    SELECT id, groupArray(arrayMap(x -> toFloat64(x), extractAll(result, '-?[0-9]+(?:\\.[0-9]+)?(?:e-?[0-9]+)?'))) AS numbers
+    FROM
+    (
+{% for fuse in [1, 0] %}        SELECT * FROM ({{ constants }} SELECT id, toString({{ query }}) AS result FROM prompts SETTINGS fuse_tensor_functions = {{ fuse }}){{ " UNION ALL" if not loop.last }}
+{% endfor %}    )
+    GROUP BY id
+)
+SETTINGS log_comment = 'steps_at_once_1_{{ name }}';
+{% endfor -%}
+
+SYSTEM FLUSH LOGS query_log, text_log;
+SELECT 'Whether an iteration can compute several steps';
+SELECT expected, if(graph LIKE '%(batch0 b0)%', 'batches', 'steps') = expected, name
+FROM
+(
+    SELECT substring(log_comment, 17) AS name, any(query_id) AS id,
+        if(name IN ({% for name, query, kind in queries if kind == "batches" %}'{{ name }}'{{ ", " if not loop.last }}{% endfor %}), 'batches', 'steps') AS expected
+    FROM system.query_log
+    WHERE current_database = currentDatabase() AND type = 'QueryFinish' AND log_comment LIKE 'steps\\_at\\_once\\_%' AND event_date >= yesterday()
+    GROUP BY name
+) AS queries
+LEFT JOIN
+(
+    SELECT query_id AS id, max(message) AS graph FROM system.text_log
+    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND logger_name = 'TensorEngine' AND message LIKE 'The graph of arrayFold%' GROUP BY id
+) AS graphs USING (id)
+ORDER BY ALL;
+
+DROP TABLE prompts;

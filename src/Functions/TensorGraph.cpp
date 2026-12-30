@@ -560,6 +560,40 @@ tryGetTensorOperation(
     return operation;
 }
 
+const EinsumSpec & getEinsumSpec(const TensorOperation & operation)
+{
+    return operation.einsum->spec;
+}
+
+const EinsumSpec::Indices & getEinsumSizes(const TensorOperation & operation)
+{
+    return operation.einsum->sizes;
+}
+
+std::optional<TensorOperation>
+addStepsToEinsum(const TensorOperation & operation, const VectorWithMemoryTracking<bool> & has_steps, EinsumSpec::Indices sizes)
+{
+    auto einsum = std::make_shared<EinsumOperation>(*operation.einsum);
+    auto & spec = einsum->spec;
+    const size_t step_index = spec.numIndices();
+    /// It has no letter in the query.
+    spec.letters.push_back(0);
+    einsum->sizes = std::move(sizes);
+    einsum->sizes.push_back(EinsumSpec::UNKNOWN_SIZE);
+    einsum->options.aligned_index = step_index;
+    for (size_t i = 0; i < spec.inputs.size(); ++i)
+        if (has_steps[i])
+            spec.inputs[i].insert(spec.inputs[i].begin(), step_index);
+    spec.output.insert(spec.output.begin(), step_index);
+
+    if (!isEinsumSupported(spec, einsum->sizes)
+        || !makeEinsumGraph(spec, einsum->sizes, VectorWithMemoryTracking<String>(spec.inputs.size()), "", einsum->options).is_supported)
+        return {};
+    TensorOperation result;
+    result.einsum = std::move(einsum);
+    return result;
+}
+
 std::string_view tryGetElementwiseTensorOperation(std::string_view function_name)
 {
     static constexpr std::pair<std::string_view, std::string_view> operations[]
