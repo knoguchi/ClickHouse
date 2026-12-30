@@ -71,7 +71,7 @@ The other functions of the graphs outside of loops can also be used, for tensors
 | Named dimensions | Done: in the type, in subscripts, in `dotProduct`; `arrayMap` and `einsum` keep the names |
 | `...` in the subscripts of `einsum` | Done |
 | `FixedArray` in `-ForEach` | Done, the result is an `Array` |
-| Blocks and sliding windows | Not done, the RFC calls them unnecessary for now |
+| Blocks and sliding windows | Done: `arrayBlocks(arr, sizes)`, `arraySlidingWindows(arr, sizes[, steps])` |
 
 ## Shapes instead of types
 
@@ -122,6 +122,8 @@ These need no change in TE.
 | `arraySlice`, `arrayPopBack`, `arrayPopFront`, `arrayPushBack`, `arrayPushFront`, `arrayConcat`, `arrayResize`, `arrayShiftLeft`, `arrayShiftRight`, `arrayElement` | `slice`, `concat` | Done |
 | `arrayReverse`, `reverse`, `arrayRotateLeft`, `arrayRotateRight`, `arrayRemoveAt`, `arrayShingles`, `arrayCombinations`, `arrayPermutations`, `arrayPartialPermutations` | `gather` | Done, up to 65536 positions |
 | `arrayTranspose`, `arrayFlatten` | `transpose`, `reshape` | Done |
+| `arrayBlocks` | `reshape`, `transpose` | Done |
+| `arraySlidingWindows` | `gather` or `slice`, `reshape`, `transpose` | Done, up to 65536 positions in a dimension |
 | `arrayTopK`, `arrayBottomK` | `top_k_values` | Done without a lambda. With one, only in loops |
 | `arrayWithConstant`, `replicate`, `arrayEnumerate` | Constants | Done |
 | `length`, `arrayFlattenedLength`, `empty`, `notEmpty` | Constants | Done in lambda functions |
@@ -251,6 +253,10 @@ On the CPU, TE calls every operation for every row, so a graph of short vectors 
 and distances this is so below about 256 elements, so shorter ones are computed as usual, except in lambda functions, loops and on the GPU.
 Graphs of other functions, such as `arraySum`, can be slower for vectors of about 8 elements, and are not excluded.
 
+A graph of overlapping windows copies the elements several times. A 3 × 3 convolution written as `einsum` of `arraySlidingWindows` over
+8 images of 720 × 1280 takes 12 ms on the GPU instead of 90 ms with a separate `arraySlidingWindows`. On one CPU thread it takes 290 ms,
+and 180 to 290 ms with the separate function.
+
 TE stores the result of every operation, so a value that is larger than the cache of the CPU, such as an image, is written to memory once for
 each of them. With blocks of one image, as `MergeTree` reads them, the grayscale in `Float64` takes 145 ms for 40 images, and 131 ms with
 separate functions.
@@ -259,4 +265,4 @@ A graph without products of matrices is computed in batches of rows that fit in 
 
 ## Tests
 
-`06502` to `06533` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522`, `06524` and `06533` need a GPU.
+`06502` to `06535` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522`, `06524` and `06533` need a GPU.
