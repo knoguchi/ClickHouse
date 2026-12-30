@@ -1,0 +1,17 @@
+[0,1]
+[1,1]
+[0,1]
+[1,1]
+Kept on the GPU, if there is one
+1
+Another graph, also in the same query
+[1,1]
+[1,1]
+[0,1]	[1]
+[1,1]	[2]
+A graph that does not fit the weights
+[0,1]
+[1,1]
+Other weights
+[0,10]
+[10,10]

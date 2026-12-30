@@ -9,12 +9,16 @@
 #include <Common/VectorWithMemoryTracking.h>
 
 #include <memory>
+#include <mutex>
 
 
 namespace DB
 {
 
 struct StorageID;
+
+/// A graph that Tensor Engine has loaded with its weights. Defined by the function `tensor_run`.
+class TensorModel;
 
 /// The weights of a model, read from a table. Immutable. The memory belongs to the server, not to the query that read them.
 struct TensorWeights
@@ -31,6 +35,16 @@ struct TensorWeights
     VectorWithMemoryTracking<Weight> weights;
     Columns columns;
     size_t allocated_bytes = 0;
+
+    /// The model that used the weights last, if Tensor Engine computes on a GPU: the copy of the weights in the memory of the GPU
+    /// exists as long as the model. The model refers to the weights, so it is declared after them.
+    struct LastModel
+    {
+        std::mutex mutex;
+        String graph TSA_GUARDED_BY(mutex);
+        std::shared_ptr<const TensorModel> model TSA_GUARDED_BY(mutex);
+    };
+    std::unique_ptr<LastModel> last_model = std::make_unique<LastModel>();
 };
 
 using TensorWeightsPtr = std::shared_ptr<TensorWeights>;

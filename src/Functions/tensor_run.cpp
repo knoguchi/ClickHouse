@@ -21,6 +21,7 @@
 #include <Interpreters/ProcessList.h>
 #include <Interpreters/TensorWeightCache.h>
 #include <Common/CurrentThread.h>
+#include <Common/ServerOwnedMemory.h>
 #include <Common/VectorWithMemoryTracking.h>
 #include <Common/assert_cast.h>
 
@@ -28,6 +29,7 @@
 #include <exception>
 #include <memory>
 #include <optional>
+#include <utility>
 
 #include <fmt/ranges.h>
 
@@ -65,6 +67,67 @@ void checkError(int32_t code, const te_error & error)
 {
     TensorEngine::checkError(code, error, function_name, ErrorCodes::BAD_ARGUMENTS);
 }
+
+}
+
+/// A loaded graph. The weights must outlive it, since `te_model_load` does not copy them.
+class TensorModel
+{
+public:
+    TensorModel(std::string_view graph, const TensorWeights & weights)
+    {
+        te_error error;
+        uint64_t count = 0;
+        checkError(te_graph_shared_inputs(graph.data(), graph.size(), nullptr, 0, &count, &error), error);
+        if (count != weights.weights.size())
+            throw Exception(
+                ErrorCodes::BAD_ARGUMENTS, "The graph in function {} has {} shared inputs, but there are {} weights in the table",
+                function_name, count, weights.weights.size());
+
+        VectorWithMemoryTracking<te_model_result> declared(count);
+        if (count)
+            checkError(te_graph_shared_inputs(graph.data(), graph.size(), declared.data(), count, &count, &error), error);
+
+        VectorWithMemoryTracking<te_shared> shared;
+        shared.reserve(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto & weight = weights.weights[i];
+            const auto & type = declared[i];
+            if (TensorEngine::getDType(weight.element_type) != type.dtype)
+                throw Exception(
+                    ErrorCodes::BAD_ARGUMENTS, "The weight {} in function {} has elements of another type than the shared input of the graph",
+                    i, function_name);
+            if (weight.byte_len != type.byte_len)
+                throw Exception(
+                    ErrorCodes::SIZES_OF_ARRAYS_DONT_MATCH,
+                    "The weight {} in function {} has {} bytes, but the shape [{}] of the shared input of the graph needs {}",
+                    i, function_name, weight.byte_len, fmt::join(type.shape, type.shape + type.rank, ","), type.byte_len);
+            shared.push_back({
+                .descriptor = {.dtype = type.dtype, .rank = type.rank, .shape = type.shape},
+                .data = weight.data,
+                .byte_len = weight.byte_len});
+        }
+        checkError(te_model_load(graph.data(), graph.size(), shared.data(), shared.size(), &model, &error), error);
+    }
+
+    ~TensorModel()
+    {
+        te_model_release(model);
+        TensorEngine::updateGPUWeightBytes();
+    }
+
+    TensorModel(const TensorModel &) = delete;
+    TensorModel & operator=(const TensorModel &) = delete;
+
+    const te_model * get() const { return model; }
+
+private:
+    te_model * model = nullptr;
+};
+
+namespace
+{
 
 /// The types of the inputs and outputs. The weights can also be blocks of 8-bit numbers.
 template <typename F>
@@ -133,66 +196,40 @@ struct TensorType
     }
 };
 
-/// A loaded graph with its weights.
-class Model
+/// Holds the weights as well.
+using ModelPtr = std::shared_ptr<const TensorModel>;
+
+ModelPtr getModel(std::string_view graph, TensorWeightsPtr weights)
 {
-public:
-    Model(std::string_view graph, TensorWeightsPtr weights_)
-        : weights(std::move(weights_))
+    struct ModelWithWeights
     {
-        te_error error;
-        uint64_t count = 0;
-        checkError(te_graph_shared_inputs(graph.data(), graph.size(), nullptr, 0, &count, &error), error);
-        if (count != weights->weights.size())
-            throw Exception(
-                ErrorCodes::BAD_ARGUMENTS, "The graph in function {} has {} shared inputs, but there are {} weights in the table",
-                function_name, count, weights->weights.size());
+        TensorWeightsPtr weights;
+        ModelPtr model;
+    };
+    auto result = std::make_shared<ModelWithWeights>(std::move(weights));
 
-        VectorWithMemoryTracking<te_model_result> declared(count);
-        if (count)
-            checkError(te_graph_shared_inputs(graph.data(), graph.size(), declared.data(), count, &count, &error), error);
-
-        VectorWithMemoryTracking<te_shared> shared;
-        shared.reserve(count);
-        for (size_t i = 0; i < count; ++i)
+    /// On the CPU, a model has rearranged copies of the weights, which the size of the cache of the weights does not include.
+    /// They are released with the query.
+    if (!TensorEngine::uses_gpu)
+        result->model = std::make_shared<const TensorModel>(graph, *result->weights);
+    else
+    {
+        /// The memory belongs to the server, like the weights.
+        ServerOwnedMemoryScope model_not_charged_to_the_query;
+        auto & last = *result->weights->last_model;
+        /// Released after the lock.
+        ModelPtr previous;
+        const std::lock_guard lock(last.mutex);
+        if (!last.model || last.graph != graph)
         {
-            const auto & weight = weights->weights[i];
-            const auto & type = declared[i];
-            if (TensorEngine::getDType(weight.element_type) != type.dtype)
-                throw Exception(
-                    ErrorCodes::BAD_ARGUMENTS, "The weight {} in function {} has elements of another type than the shared input of the graph",
-                    i, function_name);
-            if (weight.byte_len != type.byte_len)
-                throw Exception(
-                    ErrorCodes::SIZES_OF_ARRAYS_DONT_MATCH,
-                    "The weight {} in function {} has {} bytes, but the shape [{}] of the shared input of the graph needs {}",
-                    i, function_name, weight.byte_len, fmt::join(type.shape, type.shape + type.rank, ","), type.byte_len);
-            shared.push_back({
-                .descriptor = {.dtype = type.dtype, .rank = type.rank, .shape = type.shape},
-                .data = weight.data,
-                .byte_len = weight.byte_len});
+            auto model = makeServerOwned<const TensorModel>(graph, *result->weights);
+            last.graph = graph;
+            previous = std::exchange(last.model, std::move(model));
         }
-        checkError(te_model_load(graph.data(), graph.size(), shared.data(), shared.size(), &model, &error), error);
+        result->model = last.model;
     }
-
-    ~Model()
-    {
-        te_model_release(model);
-        TensorEngine::updateGPUWeightBytes();
-    }
-
-    Model(const Model &) = delete;
-    Model & operator=(const Model &) = delete;
-
-    const te_model * get() const { return model; }
-
-private:
-    /// Not copied by `te_model_load`.
-    const TensorWeightsPtr weights;
-    te_model * model = nullptr;
-};
-
-using ModelPtr = std::shared_ptr<const Model>;
+    return ModelPtr(result, result->model.get());
+}
 
 struct TensorDeleter
 {
@@ -642,7 +679,7 @@ public:
         const auto table_name = QualifiedTableName::parseFromString(String(getConstantString(arguments, 1)));
         const auto table_id = context->resolveStorageID({table_name.database, table_name.table});
 
-        auto model = std::make_shared<const Model>(graph, getTensorWeights(table_id, context));
+        auto model = getModel(graph, getTensorWeights(table_id, context));
         /// Resolved on the executing server, like the table of `joinGet`.
         context->addDistributedPlanLocalObject(DistributedPlanLocalObject::Kind::TensorWeights, table_id.getFullTableName());
 
@@ -735,7 +772,8 @@ The table with the weights must have an engine of the `MergeTree` family and the
     If the weights have different types, `Variant(Array(T1), Array(T2), ...)`, which can be created with the setting [`allow_suspicious_variant_types`](/reference/settings/session-settings#allow_suspicious_variant_types).
 
 The weights stay in memory for the next queries, up to the server setting [`tensor_weight_cache_size`](/reference/settings/server-settings/settings#tensor_weight_cache_size).
-They are read again when the table changes. A query uses the weights that the table had when the query was analyzed.
+They are read again when the table changes.
+On a GPU, a copy of them stays in its memory for the next queries with the same graph. A query uses the weights that the table had when the query was analyzed.
 
 An input is a number, a `FixedArray` or an `Array`, also multidimensional. The sizes of an `Array` can differ between rows.
 The dimensions of an output whose sizes follow from the graph and the types of the inputs are a `FixedArray`, and the others are an `Array`,

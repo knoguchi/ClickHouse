@@ -95,6 +95,9 @@ inline std::array<uint8_t, 16> newConstantIdentity()
 /// the memory of that engine. Set at the start of the server.
 inline std::atomic<bool> shares_gpu{false};
 
+/// Whether Tensor Engine has a device, on any stream.
+inline std::atomic<bool> uses_gpu{false};
+
 /// Drops the device copy of the constant with the 16-byte `identity`, see `te_forget_constant`. It does not throw, since
 /// it is called from destructors.
 inline void forgetConstant(const uint8_t * identity)
@@ -113,6 +116,7 @@ inline void useGPUStream(void * cu_stream)
     if (te_gpu_set_stream(0, cu_stream, &error) == TE_OK)
     {
         shares_gpu = true;
+        uses_gpu = true;
         return;
     }
     LOG_WARNING(getLogger("TensorEngine"), "Cannot use the GPU stream, the products with constant inputs run on the CPU: {}", std::string_view(error.message));
@@ -122,6 +126,7 @@ inline void useGPUStream(void * cu_stream)
 inline void releaseGPU()
 {
     shares_gpu = false;
+    uses_gpu = false;
     te_gpu_set_device(-1, nullptr);
     updateGPUWeightBytes();
 }
@@ -132,7 +137,10 @@ inline void useGPU(int32_t index)
 {
     te_error error{};
     if (te_gpu_set_device(index, &error) == TE_OK)
+    {
+        uses_gpu = true;
         return;
+    }
     LOG_WARNING(getLogger("TensorEngine"), "Cannot use the GPU, the products with constant inputs run on the CPU: {}", std::string_view(error.message));
 }
 
