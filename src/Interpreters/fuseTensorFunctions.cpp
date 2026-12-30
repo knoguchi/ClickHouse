@@ -29,6 +29,9 @@
 #include <fmt/ranges.h>
 
 #include <algorithm>
+#include <array>
+#include <memory>
+#include <vector>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -171,7 +174,7 @@ public:
     }
 
     /** `arrayFold` with a tuple as the accumulator. Its elements are the states: `UInt32`, tensors, and arrays that only grow: every step
-      * appends the same number of elements to them. The elements of the arrays that are folded must not be used, only their number is known.
+      * appends the same number of elements to them. The elements of the arrays that are folded can be used if they are `UInt32`.
       *
       * `if(condition, accumulator, next)`, where the condition depends only on the accumulator, ends the loop: once the condition is true,
       * the accumulator does not change any more.
@@ -237,6 +240,7 @@ private:
         LambdaTranslator translator(loop.element_type);
         translator.loop = &loop;
         loop.until.reset();
+        loop.used_arrays.clear();
         translator.addCapturedOperands(lambda);
         TensorLoopFunction result;
         result.num_arrays = node.children.size() - 2;
@@ -326,8 +330,13 @@ private:
         UnorderedMapWithMemoryTracking<const Node *, Value> values;
         /// The name of the accumulator if it is the lambda function of the loop.
         String accumulator = {};
-        /// Like `values`, for integers.
+        /// The other arguments of this function, for which the elements of the arrays with these numbers are passed.
+        UnorderedMapWithMemoryTracking<String, size_t> elements = {};
+        /// Like `inputs` and `values`, for integers.
+        UnorderedMapWithMemoryTracking<String, Value> input_numbers = {};
         UnorderedMapWithMemoryTracking<const Node *, Value> numbers = {};
+        /// The captured conditions, see `translateCondition`.
+        UnorderedMapWithMemoryTracking<String, size_t> conditions = {};
     };
 
     explicit LambdaTranslator(TypeIndex element_type_) : element_type(element_type_) { }
@@ -368,7 +377,7 @@ private:
 
         for (const auto * captured : lambda.captured_nodes)
         {
-            if (isSupportedType(captured->result_type))
+            if (isSupportedType(captured->result_type) || (isInt8Tensor(captured->result_type) && captured->column))
             {
                 if (captured_operands.emplace(captured, Value{.number = function.operands.size(), .is_mapped = false}).second)
                     function.operands.push_back(captured);
@@ -383,6 +392,12 @@ private:
         if (isTensorType(type) || (loop && tryGetTensorShape(type)))
             return getElementType(type) == element_type;
         return isNativeNumber(type);
+    }
+
+    /// A constant matrix, which multiplies `Float32`.
+    bool isInt8Tensor(const DataTypePtr & type) const
+    {
+        return loop && element_type == TypeIndex::Float32 && getElementType(type) == TypeIndex::Int8 && getRank(type) != 0 && !hasUnknownSizes(type);
     }
 
     static std::optional<Constant> tryGetConstant(const Node * node, const Scope * scope)
@@ -423,12 +438,15 @@ private:
 
     std::optional<Value> addConstantImpl(const ColumnPtr & column, size_t index, const DataTypePtr & type)
     {
-        if (!isSupportedType(type) || hasUnknownSizes(type))
+        const bool is_int8 = isInt8Tensor(type);
+        if (!is_int8 && (!isSupportedType(type) || hasUnknownSizes(type)))
             return {};
-        if (isTensorType(type))
+        if (is_int8 || isTensorType(type))
         {
+            const auto shape = tryGetTensorShape(type);
             TensorOperation operation;
-            operation.constant = TensorConstant{.column = column, .index = index, .layout = tryGetTensorLayout(type)};
+            operation.constant = TensorConstant{
+                .column = column, .index = index, .layout = std::make_shared<const TensorLayout>(shape->element_type, shape->sizes)};
             return addOperation(std::move(operation), /*is_mapped=*/ false);
         }
         const Float64 number = column->getFloat64(index);
@@ -440,8 +458,16 @@ private:
 
     Value addOperation(TensorOperation operation, bool is_mapped)
     {
+        const size_t number = function.operands.size() + function.operations.size();
+        /// In a loop, the same expression is often in several lambda functions, or in several elements of the accumulator.
+        if (loop && !operation.constant && !operation.state)
+        {
+            const auto [it, inserted] = numbers_of_operations.emplace(getTensorOperationKey(operation), number);
+            if (!inserted)
+                return {.number = it->second, .is_mapped = is_mapped};
+        }
         function.operations.push_back(std::move(operation));
-        return {.number = function.operands.size() + function.operations.size() - 1, .is_mapped = is_mapped};
+        return {.number = number, .is_mapped = is_mapped};
     }
 
     /// The arrays are constant, so that the number of steps is known.
@@ -522,14 +548,43 @@ private:
         for (size_t i = 0; i < lambda.captured_nodes.size(); ++i)
         {
             const auto * captured = lambda.captured_nodes[i];
+            if (const auto * input = captured->getWithoutAlias(); lambda.scope && input->type == ActionsDAG::ActionType::INPUT)
+            {
+                if (!lambda.scope->accumulator.empty() && input->result_name == lambda.scope->accumulator)
+                {
+                    scope.accumulator = captured_names.at(i);
+                    continue;
+                }
+                if (const auto it = lambda.scope->elements.find(input->result_name); it != lambda.scope->elements.end())
+                {
+                    scope.elements.emplace(captured_names.at(i), it->second);
+                    continue;
+                }
+            }
+            if (loop && lambda.scope && WhichDataType(captured->result_type).isUInt8())
+            {
+                if (const auto condition = translateCondition(*captured->getWithoutAlias(), *lambda.scope))
+                {
+                    scope.conditions.emplace(captured_names.at(i), *condition);
+                    continue;
+                }
+            }
             if (auto constant = tryGetConstant(captured, lambda.scope))
                 scope.constants.emplace(captured_names.at(i), std::move(*constant));
-            if (!isSupportedType(captured->result_type))
+            if (!isSupportedType(captured->result_type) && !isInt8Tensor(captured->result_type))
             {
+                if ((isNumbers(captured->result_type) || (loop && isArrayOfUInt32(captured->result_type))) && lambda.scope)
+                {
+                    if (const auto value = translateNumbers(captured, *lambda.scope))
+                        scope.input_numbers.emplace(captured_names.at(i), *value);
+                    continue;
+                }
                 if (auto captured_lambda = tryGetLambda(captured, lambda.scope))
                     scope.lambdas.emplace(captured_names.at(i), std::move(*captured_lambda));
                 continue;
             }
+            if (!lambda.scope && !captured_operands.contains(captured))
+                continue;
             const auto value = lambda.scope ? translate(captured, *lambda.scope) : captured_operands.at(captured);
             /// The dimensions of a value that depends on the arguments of the outer function would not be aligned.
             if (value && !value->is_mapped)
@@ -561,18 +616,63 @@ private:
         return result;
     }
 
+    /// `arrayMap((name, ...) -> expression, [value], ...)[1]` gives names to values.
+    /// Unlike an alias, a name does not repeat the expression of the value everywhere it is used.
+    struct NamedValues
+    {
+        Lambda lambda;
+        Scope scope;
+        const Node * result;
+    };
+
+    std::unique_ptr<NamedValues> translateNamedValues(const Node & node, Scope & scope)
+    {
+        if (!loop || !isFunction(&node, "arrayElement") || tryGetInteger(node.children.at(1), scope) != 1)
+            return nullptr;
+        const auto * map = node.children.at(0)->getWithoutAlias();
+        if (map->column || !isFunction(map, "arrayMap"))
+            return nullptr;
+        auto lambda = tryGetLambda(map->children.at(0), &scope);
+        const auto * output = lambda ? tryGetResult(*lambda) : nullptr;
+        if (!output)
+            return nullptr;
+
+        Scope result_scope = makeScope(*lambda);
+        size_t argument_number = 0;
+        for (const auto & argument : lambda->capture.lambda_arguments)
+        {
+            const auto * array = map->children.at(++argument_number)->getWithoutAlias();
+            if (!isFunction(array, "array") || array->children.size() != 1)
+                return nullptr;
+            const auto * element = array->children[0];
+            const bool has_numbers = isNumbers(element->result_type) || isArrayOfUInt32(element->result_type);
+            const auto value = has_numbers ? translateNumbers(element, scope) : translate(element, scope);
+            if (!value || value->is_mapped)
+                return nullptr;
+            (has_numbers ? result_scope.input_numbers : result_scope.inputs).insert_or_assign(argument.name, *value);
+        }
+        return std::make_unique<NamedValues>(std::move(*lambda), std::move(result_scope), output);
+    }
+
     /// The next values of all states.
     std::optional<Values> translateStep(const Lambda & lambda)
     {
-        Scope scope = makeScope(lambda);
+        Scope step_scope = makeScope(lambda);
         for (const auto & argument : lambda.capture.lambda_arguments)
-            scope.inputs.erase(argument.name);
-        scope.accumulator = lambda.capture.lambda_arguments.front().name;
+            step_scope.inputs.erase(argument.name);
+        step_scope.accumulator = lambda.capture.lambda_arguments.front().name;
+        size_t argument_number = 0;
+        for (const auto & argument : lambda.capture.lambda_arguments)
+        {
+            if (argument_number > 0 && WhichDataType(argument.type).isUInt32())
+                step_scope.elements.emplace(argument.name, argument_number - 1);
+            ++argument_number;
+        }
 
         const auto is_accumulator = [&](const Node * node)
         {
             node = node->getWithoutAlias();
-            return node->type == ActionsDAG::ActionType::INPUT && node->result_name == scope.accumulator;
+            return node->type == ActionsDAG::ActionType::INPUT && node->result_name == step_scope.accumulator;
         };
 
         const auto * output = tryGetResult(lambda);
@@ -581,11 +681,23 @@ private:
         output = skipTupleCast(output);
         if (isFunction(output, "if") && is_accumulator(output->children.at(1)))
         {
-            loop->until = translateCondition(*output->children.at(0)->getWithoutAlias(), scope);
+            loop->until = translateCondition(*output->children.at(0)->getWithoutAlias(), step_scope);
             if (!loop->until)
                 return {};
             output = skipTupleCast(output->children.at(2)->getWithoutAlias());
         }
+
+        /// The scopes refer to each other.
+        std::vector<std::unique_ptr<NamedValues>> named_values;
+        while (isFunction(output, "arrayElement"))
+        {
+            auto next = translateNamedValues(*output, named_values.empty() ? step_scope : named_values.back()->scope);
+            if (!next)
+                return {};
+            output = skipTupleCast(next->result);
+            named_values.push_back(std::move(next));
+        }
+        Scope & scope = named_values.empty() ? step_scope : named_values.back()->scope;
         if (!isFunction(output, "tuple"))
             return {};
 
@@ -628,11 +740,11 @@ private:
     }
 
     /// The sizes that are not known are equal to any size.
-    static bool isSameShape(const DataTypePtr & lhs, const DataTypePtr & rhs)
+    static bool isSameShape(const DataTypePtr & lhs, const DataTypePtr & rhs, bool same_type = true)
     {
         const auto a = tryGetTensorShape(lhs);
         const auto b = tryGetTensorShape(rhs);
-        return a && b && a->element_type == b->element_type
+        return a && b && (!same_type || a->element_type == b->element_type)
             && std::ranges::equal(a->sizes, b->sizes, [](UInt64 x, UInt64 y)
                { return x == y || x == TensorShape::UNKNOWN_SIZE || y == TensorShape::UNKNOWN_SIZE; });
     }
@@ -641,6 +753,15 @@ private:
     std::optional<Value> tryGetState(const Node * node, const Scope & scope) const
     {
         node = node->getWithoutAlias();
+        if (loop && node->type == ActionsDAG::ActionType::INPUT)
+        {
+            /// A lambda function captures the whole expression.
+            for (const auto * inputs : {&scope.inputs, &scope.input_numbers})
+                if (const auto it = inputs->find(node->result_name); it != inputs->end())
+                    if (std::ranges::contains(loop->states, it->second.number, &TensorLoop::State::current))
+                        return it->second;
+            return {};
+        }
         const auto index = loop ? tryGetTupleElement(*node) : std::nullopt;
         if (!index)
             return {};
@@ -668,17 +789,36 @@ private:
     {
         if (auto state = tryGetState(node, scope))
             return state;
+        if (node->type == ActionsDAG::ActionType::INPUT)
+        {
+            if (const auto it = scope.input_numbers.find(node->result_name); it != scope.input_numbers.end())
+                return it->second;
+            const auto it = scope.elements.find(node->result_name);
+            if (it == scope.elements.end())
+                return {};
+            loop->used_arrays.insert(it->second);
+            return addExpression(fmt::format("(reshape x{} 1)", it->second), {});
+        }
         if (node->type != ActionsDAG::ActionType::FUNCTION || node->column)
             return {};
         const String & name = node->function_base->getName();
+        if (name == "arrayElement")
+        {
+            const auto named = translateNamedValues(*node, scope);
+            return named ? translateNumbers(named->result, named->scope) : std::nullopt;
+        }
 
         if (isCast(node) || name == "toUInt32" || name == "toUInt64" || name == "toInt64")
         {
             const WhichDataType type(node->result_type);
-            if (type.isUInt32() || type.isUInt64() || type.isInt64() || isArrayOfUInt32(node->result_type))
+            if (type.isUInt32() || type.isUInt64() || type.isInt64() || isArrayOfUInt32(node->result_type) || isTensorOfUInt32(node->result_type))
                 return translateNumbers(node->children.at(0), scope);
             return {};
         }
+        if (name == "if")
+            return translateIf(*node, scope);
+        if (name == "arrayTopK")
+            return translateTopK(*node, scope);
         if (name == "arrayConcat" || name == "arrayPushBack")
             return translateAppend(*node, scope, /*has_numbers=*/ true);
         if (name == "plus" || name == "minus")
@@ -709,6 +849,110 @@ private:
         return {};
     }
 
+    /// `UInt32`, or a `FixedArray` of it.
+    static bool isTensorOfUInt32(const DataTypePtr & type)
+    {
+        const auto * fixed_array = typeid_cast<const DataTypeFixedArray *>(type.get());
+        return fixed_array && WhichDataType(fixed_array->getNestedType()).isUInt32();
+    }
+
+    bool isNumbers(const DataTypePtr & type) const { return loop && (WhichDataType(type).isUInt32() || isTensorOfUInt32(type)); }
+
+    /// `if(condition, number, number)`, see `translateCondition`.
+    std::optional<Value> translateIf(const Node & node, Scope & scope)
+    {
+        const auto condition = translateCondition(*node.children.at(0)->getWithoutAlias(), scope);
+        if (!condition || !WhichDataType(node.result_type).isUInt32())
+            return {};
+
+        std::optional<UInt32> offset;
+        std::array<std::optional<Value>, 2> branches;
+        for (size_t i = 0; i < 2; ++i)
+        {
+            if (tryGetInteger(node.children.at(i + 1), scope))
+                continue;
+            branches[i] = translateNumbers(node.children.at(i + 1), scope);
+            if (!branches[i] || branches[i]->grown_state || (offset && *offset != branches[i]->offset))
+                return {};
+            offset = branches[i]->offset;
+        }
+        for (size_t i = 0; i < 2; ++i)
+        {
+            if (branches[i])
+                continue;
+            TensorOperation operation;
+            operation.indices.push_back(static_cast<UInt32>(*tryGetInteger(node.children.at(i + 1), scope)) - offset.value_or(0));
+            branches[i] = addOperation(std::move(operation), /*is_mapped=*/ false);
+        }
+        /// The condition is 0 or 1.
+        auto result = addExpression(
+            "(gather (concat (reshape $1 1) (reshape $0 1) 0) (reshape $2 1) 0)", {branches[0]->number, branches[1]->number, *condition});
+        result.offset = offset.value_or(0);
+        return result;
+    }
+
+    /// `arrayTopK((position, x) -> x, k, range(1, n + 1), tensor)`: the positions of the largest elements, from 1.
+    std::optional<Value> translateTopK(const Node & node, Scope & scope)
+    {
+        if (node.children.size() != 4)
+            return {};
+        const auto * tensor = node.children[3]->getWithoutAlias();
+        const auto lambda = tryGetLambda(node.children[0], &scope);
+        const auto size = tryGetInteger(node.children[1], scope);
+        const auto positions = tryGetConstant(node.children[2], &scope);
+        if (!lambda || !size || !positions || !isTensorType(tensor->result_type) || getRank(tensor->result_type) != 1 || !isSupportedType(tensor->result_type))
+            return {};
+        const size_t num_elements = tryGetTensorLayout(tensor->result_type)->num_elements;
+        if (*size <= 0 || static_cast<size_t>(*size) > num_elements)
+            return {};
+
+        const auto * key = tryGetResult(*lambda);
+        if (!key || key->type != ActionsDAG::ActionType::INPUT || lambda->capture.lambda_arguments.size() != 2
+            || key->result_name != lambda->capture.lambda_arguments.back().name)
+            return {};
+
+        const auto * type = typeid_cast<const DataTypeArray *>(positions->type.get());
+        const ColumnPtr data = type ? getConstantData(positions->column) : nullptr;
+        const auto * array = data && !data->empty() ? typeid_cast<const ColumnArray *>(data.get()) : nullptr;
+        if (!array || !WhichDataType(type->getNestedType()).isNativeUInt() || array->getOffsets()[0] != num_elements)
+            return {};
+        for (size_t i = 0; i < num_elements; ++i)
+            if (array->getData().getUInt(i) != i + 1)
+                return {};
+
+        const auto value = translate(tensor, scope);
+        if (!value || value->is_mapped)
+            return {};
+        auto result = addExpression(fmt::format("(top_k_indices $0 {})", *size), {value->number});
+        result.offset = 1;
+        return result;
+    }
+
+    /// `arrayMap(i -> tensor[i], numbers)`: the rows with these positions.
+    std::optional<Value> translateSelection(const Node & node, Scope & scope)
+    {
+        const auto shape = tryGetTensorShape(node.result_type);
+        const auto lambda = shape && !shape->hasUnknownSizes() ? tryGetLambda(node.children.at(0), &scope) : std::nullopt;
+        const auto * body = lambda ? tryGetResult(*lambda) : nullptr;
+        if (!body || !isFunction(body, "arrayElement"))
+            return {};
+        const auto * index = body->children.at(1)->getWithoutAlias();
+        if (index->type != ActionsDAG::ActionType::INPUT || index->result_name != lambda->capture.lambda_arguments.front().name)
+            return {};
+        const auto & type = body->children.at(0)->result_type;
+        if ((!isTensorType(type) || !isSupportedType(type)) && !isInt8Tensor(type))
+            return {};
+
+        const auto numbers = translateNumbers(node.children.at(1), scope);
+        if (!numbers || numbers->offset != 1)
+            return {};
+        Scope lambda_scope = makeScope(*lambda);
+        const auto tensor = translate(body->children.at(0), lambda_scope);
+        if (!tensor || tensor->is_mapped)
+            return {};
+        return addExpression("(gather $0 $1 0)", {tensor->number, numbers->number});
+    }
+
     static std::optional<Int64> tryGetInteger(const Node * node, const Scope & scope)
     {
         const auto constant = tryGetConstant(node, &scope);
@@ -727,6 +971,12 @@ private:
     /// `has(array, number)`, `number IN (...)` or `number = constant`. The result is not zero if the condition is true.
     std::optional<size_t> translateCondition(const Node & node, Scope & scope)
     {
+        if (node.type == ActionsDAG::ActionType::INPUT)
+        {
+            const auto it = scope.conditions.find(node.result_name);
+            return it == scope.conditions.end() ? std::nullopt : std::optional(it->second);
+        }
+
         VectorWithMemoryTracking<UInt64> numbers;
         const Node * number_node = nullptr;
         if (isFunction(&node, "has"))
@@ -850,12 +1100,16 @@ private:
     std::optional<Value> translateRow(const Node & node, Scope & scope)
     {
         const auto & type = node.children.at(0)->result_type;
-        if (!isTensorType(type) || !isTensorType(node.result_type) || !isSupportedType(type))
+        const auto result_shape = tryGetTensorShape(node.result_type);
+        if ((!isTensorType(type) || !isSupportedType(type)) && !isInt8Tensor(type))
+            return {};
+        /// A number is a tensor of the shape `[1]`.
+        if (!result_shape && !isSupportedType(node.result_type))
             return {};
         const auto tensor = translate(node.children[0], scope);
         if (!tensor || tensor->is_mapped)
             return {};
-        const auto shape = fmt::format("{}", fmt::join(tryGetTensorLayout(node.result_type)->shape, " "));
+        const String shape = result_shape ? fmt::format("{}", fmt::join(result_shape->sizes, " ")) : "1";
 
         /// The number of elements before the current step.
         const auto * index = node.children.at(1)->getWithoutAlias();
@@ -915,6 +1169,8 @@ private:
             return {};
 
         const String & name = node.function_base->getName();
+        if (name == "arrayMap" && node.children.size() == 2 && isNumbers(node.children[1]->result_type))
+            return translateSelection(node, scope);
         if (name == "arrayMap")
             return translateNestedArrayMap(node, scope);
         if (name == "arrayFold")
@@ -928,7 +1184,14 @@ private:
             if (name == "arrayConcat" || name == "arrayPushBack")
                 return isSupportedType(node.result_type) ? translateAppend(node, scope, /*has_numbers=*/ false) : std::nullopt;
             if (name == "arrayElement")
+            {
+                if (const auto named = translateNamedValues(node, scope))
+                {
+                    const auto value = isSupportedType(named->result->result_type) ? translate(named->result, named->scope) : std::nullopt;
+                    return value && !value->is_mapped ? value : std::nullopt;
+                }
                 return translateRow(node, scope);
+            }
         }
 
         /// All intermediate values have the type of the elements, so a cast to it does nothing.
@@ -937,6 +1200,12 @@ private:
         const TypeIndex result_element_type = getElementType(node.result_type);
         if (result_element_type != element_type && (is_cast || result_element_type != TypeIndex::Float64))
             return {};
+
+        if (is_cast && isInt8Tensor(node.children.at(0)->result_type) && isSameShape(node.children[0]->result_type, node.result_type, /*same_type=*/ false))
+        {
+            const auto operand = translate(node.children[0], scope);
+            return operand ? std::optional(addExpression("(dequantize $0)", {operand->number})) : std::nullopt;
+        }
 
         const bool is_softmax = name == "softmax";
         const std::string_view operation_name = is_softmax ? name : tryGetElementwiseTensorOperation(name);
@@ -1054,6 +1323,7 @@ private:
     TensorLoop * loop = nullptr;
     UnorderedMapWithMemoryTracking<const Node *, Value> captured_operands;
     MapWithMemoryTracking<std::pair<const IColumn *, size_t>, Value> constant_values;
+    UnorderedMapWithMemoryTracking<String, size_t> numbers_of_operations;
 };
 
 std::optional<TensorFunction> tryGetFunction(const Node & node)

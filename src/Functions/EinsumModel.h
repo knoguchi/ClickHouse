@@ -34,6 +34,14 @@ struct EinsumGraph
     bool is_supported = true;
 };
 
+struct EinsumGraphOptions
+{
+    /// For each tensor, whether its elements are `Int8`. Then it can only be the matrix on the right of a product. Empty if there are none.
+    VectorWithMemoryTracking<bool> is_int8;
+    /// Multiply by every matrix of the second tensor, as in `i,eij->ej`, on its own, so that the tensor is not transposed.
+    bool broadcast_batch = false;
+};
+
 /// Whether Tensor Engine supports the number of dimensions. All `sizes` must be positive or unknown.
 bool isEinsumSupported(const EinsumSpec & spec, const EinsumSpec::Indices & sizes);
 
@@ -45,7 +53,11 @@ bool isEinsumSupported(const EinsumSpec & spec, const EinsumSpec::Indices & size
   * over, a product of elements. The indices of a single tensor that nothing else needs are summed before.
   */
 EinsumGraph makeEinsumGraph(
-    const EinsumSpec & spec, const EinsumSpec::Indices & sizes, const VectorWithMemoryTracking<String> & input_names, const String & prefix);
+    const EinsumSpec & spec,
+    const EinsumSpec::Indices & sizes,
+    const VectorWithMemoryTracking<String> & input_names,
+    const String & prefix,
+    const EinsumGraphOptions & options = {});
 
 /** The sum of products of the function `einsum`, for tensors of `Float32` or `Float64` of the same sizes in every row,
   * as a graph of Tensor Engine (see `tensor_engine.h` and `makeEinsumGraph`).

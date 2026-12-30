@@ -64,6 +64,9 @@ struct TensorOperation
 
 using TensorOperations = VectorWithMemoryTracking<TensorOperation>;
 
+/// Equal for operations with equal results. Not for `constant` and `state`.
+String getTensorOperationKey(const TensorOperation & operation);
+
 /// A shared input that belongs to an operation: a constant tensor, or numbers, for example, the positions of a diagonal for `einsum`.
 struct TensorOperationInput
 {
@@ -96,7 +99,7 @@ void formatTensorOperations(const TensorOperations & operations, TypeIndex eleme
 /// Whether the values are tensors that Tensor Engine computes with: a (multidimensional) `FixedArray` of `Float32` or `Float64`.
 bool isTensorType(const DataTypePtr & type);
 
-/// A (multidimensional) `FixedArray` or `Array` of numbers.
+/// A (multidimensional) `FixedArray` or `Array` of numbers. `Int8` is for constant matrices in a loop.
 struct TensorShape
 {
     static constexpr UInt64 UNKNOWN_SIZE = std::numeric_limits<UInt64>::max();
@@ -108,7 +111,7 @@ struct TensorShape
     bool hasUnknownSizes() const { return std::ranges::contains(sizes, UNKNOWN_SIZE); }
 };
 
-/// Null if the elements are not `Float32` or `Float64`, if there are no dimensions, or if there are too many or too large ones.
+/// Null if the elements are not `Float32`, `Float64` or `Int8`, if there are no dimensions, or if there are too many or too large ones.
 std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type);
 
 /// The operation, without operands, that a function computes, for example, `add` for `plus` with a tensor as the result.

@@ -79,15 +79,27 @@ public:
     {
         String name;
         Indices indices;
+        bool is_int8 = false;
     };
 
-    GraphWriter(const Indices & sizes_, const String & prefix_) : sizes(sizes_), prefix(prefix_) {}
+    GraphWriter(const Indices & sizes_, const String & prefix_, bool broadcast_batch_)
+        : sizes(sizes_), prefix(prefix_), broadcast_batch(broadcast_batch_)
+    {
+    }
 
     String bind(const String & expression)
     {
         String name = fmt::format("{}{}", prefix, num_bindings++);
         bindings += fmt::format("({} {})", name, expression);
         return name;
+    }
+
+    /// The matrix on the right of a product. With an `Int8` matrix, Tensor Engine would also round the elements on the left to 8 bits,
+    /// so the result would be another one than without the graph.
+    String arrangeMatrix(const Value & value, const VectorWithMemoryTracking<Indices> & groups)
+    {
+        const String name = arrange(value, groups);
+        return value.is_int8 ? bind(fmt::format("(dequantize {})", name)) : name;
     }
 
     /// The tensor with a dimension for each of `groups`, which have all its indices: the product of the sizes of the group.
@@ -142,6 +154,7 @@ public:
             (is_needed(index) ? kept : summed).push_back(index);
         if (summed.empty())
             return value;
+        is_supported &= !value.is_int8;
         const String sums = bind(fmt::format("(reduce_sum {} 1)", arrange(value, {kept, summed})));
         return split(sums, std::move(kept));
     }
@@ -178,6 +191,7 @@ public:
             product_shape.push_back(productOf(batch, sizes));
         if (summed.empty())
         {
+            is_supported &= !a.is_int8 && !b.is_int8;
             VectorWithMemoryTracking<Indices> a_groups;
             VectorWithMemoryTracking<Indices> b_groups;
             if (!batch.empty() || (rows.empty() && columns.empty()))
@@ -206,11 +220,29 @@ public:
         {
             /// The vectors of all rows by a constant matrix are one product of matrices for Tensor Engine, a constant matrix
             /// by the vectors is not.
-            if (columns.empty() && !rows.empty())
+            if ((columns.empty() && !rows.empty() && !b.is_int8) || a.is_int8)
             {
                 std::swap(a, b);
                 std::swap(rows, columns);
             }
+            is_supported &= !a.is_int8;
+
+            /// The indices of the matrices that `b` consists of.
+            Indices repeated;
+            if (broadcast_batch && batch.empty())
+                for (size_t i = 0; i < b.indices.size() && contains(columns, b.indices[i]); ++i)
+                    repeated.push_back(b.indices[i]);
+            if (!repeated.empty() && repeated.size() < columns.size())
+            {
+                std::erase_if(columns, [&](size_t index) { return contains(repeated, index); });
+                const String lhs = arrange(a, {{}, rows, summed});
+                product = bind(fmt::format("(matmul {} {})", lhs, arrangeMatrix(b, {repeated, summed, columns})));
+                Indices result = repeated;
+                result.insert(result.end(), rows.begin(), rows.end());
+                result.insert(result.end(), columns.begin(), columns.end());
+                return split(product, std::move(result));
+            }
+
             VectorWithMemoryTracking<Indices> a_groups{summed};
             VectorWithMemoryTracking<Indices> b_groups{summed, columns};
             if (!rows.empty() || !batch.empty())
@@ -225,7 +257,7 @@ public:
                 b_groups.insert(b_groups.begin(), batch);
             }
             const String lhs = arrange(a, a_groups);
-            product = bind(fmt::format("(matmul {} {})", lhs, arrange(b, b_groups)));
+            product = bind(fmt::format("(matmul {} {})", lhs, arrangeMatrix(b, b_groups)));
         }
 
         Indices result = batch;
@@ -253,6 +285,7 @@ public:
 private:
     const Indices & sizes;
     const String & prefix;
+    const bool broadcast_batch;
     String bindings;
     size_t num_bindings = 0;
     bool is_supported = true;
@@ -288,10 +321,15 @@ bool isEinsumSupported(const EinsumSpec & spec, const Indices & sizes)
 }
 
 EinsumGraph makeEinsumGraph(
-    const EinsumSpec & spec, const Indices & sizes, const VectorWithMemoryTracking<String> & input_names, const String & prefix)
+    const EinsumSpec & spec,
+    const Indices & sizes,
+    const VectorWithMemoryTracking<String> & input_names,
+    const String & prefix,
+    const EinsumGraphOptions & options)
 {
     EinsumGraph graph;
-    GraphWriter writer(sizes, prefix);
+    GraphWriter writer(sizes, prefix, options.broadcast_batch);
+    const auto is_int8 = [&](size_t input) { return !options.is_int8.empty() && options.is_int8[input]; };
     VectorWithMemoryTracking<GraphWriter::Value> values;
 
     for (size_t i = 0; i < spec.inputs.size(); ++i)
@@ -300,7 +338,7 @@ EinsumGraph makeEinsumGraph(
         const Indices unique = uniqueIndices(indices);
         if (unique.size() == indices.size())
         {
-            values.push_back({input_names[i], indices});
+            values.push_back({input_names[i], indices, is_int8(i)});
             continue;
         }
 
@@ -343,7 +381,8 @@ EinsumGraph makeEinsumGraph(
         output_groups.emplace_back();
     graph.output = writer.arrange(result, output_groups);
     graph.bindings = writer.getBindings();
-    graph.is_supported = writer.isSupported();
+    /// The result would be of another type.
+    graph.is_supported = writer.isSupported() && !result.is_int8;
     return graph;
 }
 

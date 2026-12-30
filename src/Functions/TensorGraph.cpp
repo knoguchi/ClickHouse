@@ -25,6 +25,8 @@
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
+#include <bit>
+
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -45,7 +47,21 @@ struct EinsumOperation
 {
     EinsumSpec spec;
     EinsumSpec::Indices sizes;
+    EinsumGraphOptions options;
 };
+
+String getTensorOperationKey(const TensorOperation & operation)
+{
+    String key = fmt::format("{} {} {} {} {}", operation.name, operation.expression, fmt::join(operation.operands, ","),
+        fmt::join(operation.indices, ","), std::bit_cast<UInt64>(operation.number));
+    if (operation.einsum)
+    {
+        for (const auto & indices : operation.einsum->spec.inputs)
+            key += fmt::format(" {}", fmt::join(indices, ","));
+        key += fmt::format(" -> {} {}", fmt::join(operation.einsum->spec.output, ","), fmt::join(operation.einsum->sizes, ","));
+    }
+    return key;
+}
 
 namespace
 {
@@ -368,7 +384,7 @@ void formatTensorOperations(const TensorOperations & operations, TypeIndex eleme
         String value = fmt::format("v{}", text.values.size());
         if (operation.einsum)
         {
-            auto graph = makeEinsumGraph(operation.einsum->spec, operation.einsum->sizes, operands, value + "_");
+            auto graph = makeEinsumGraph(operation.einsum->spec, operation.einsum->sizes, operands, value + "_", operation.einsum->options);
             text.bindings += graph.bindings;
             value = std::move(graph.output);
             for (auto & diagonal : graph.diagonals)
@@ -379,7 +395,9 @@ void formatTensorOperations(const TensorOperations & operations, TypeIndex eleme
         }
         else if (operation.constant)
         {
-            text.declarations += fmt::format("(shared {} {} ({}))", value, type_name, fmt::join(operation.constant->layout->shape, " "));
+            const auto & layout = *operation.constant->layout;
+            text.declarations += fmt::format(
+                "(shared {} {} ({}))", value, layout.element_type == TypeIndex::Int8 ? std::string_view("Int8") : type_name, fmt::join(layout.shape, " "));
             text.inputs.push_back({.constant = operation.constant, .indices = {}});
         }
         else if (!operation.indices.empty())
@@ -430,17 +448,12 @@ bool isTensorType(const DataTypePtr & type)
 std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type)
 {
     TensorShape shape;
-    size_t num_elements = 1;
     const IDataType * element_type = type.get();
     while (true)
     {
         if (const auto * fixed_array = typeid_cast<const DataTypeFixedArray *>(element_type))
         {
-            const size_t size = fixed_array->getArraySize();
-            if (size == 0 || size > TensorLayout::MAX_VALUE_BYTES / sizeof(Float64) / num_elements)
-                return {};
-            num_elements *= size;
-            shape.sizes.push_back(size);
+            shape.sizes.push_back(fixed_array->getArraySize());
             element_type = fixed_array->getNestedType().get();
         }
         else if (const auto * array = typeid_cast<const DataTypeArray *>(element_type))
@@ -452,8 +465,18 @@ std::optional<TensorShape> tryGetTensorShape(const DataTypePtr & type)
             break;
     }
     shape.element_type = element_type->getTypeId();
-    if (shape.sizes.empty() || shape.sizes.size() > TE_MAX_RANK || !TensorLayout::isSupportedElementType(shape.element_type))
+    const bool is_int8 = shape.element_type == TypeIndex::Int8;
+    if (shape.sizes.empty() || shape.sizes.size() > TE_MAX_RANK || (!is_int8 && !TensorLayout::isSupportedElementType(shape.element_type)))
         return {};
+    size_t max_elements = TensorLayout::MAX_VALUE_BYTES / (is_int8 ? sizeof(Int8) : sizeof(Float64));
+    for (UInt64 size : shape.sizes)
+    {
+        if (size == TensorShape::UNKNOWN_SIZE)
+            continue;
+        if (size == 0 || size > max_elements)
+            return {};
+        max_elements /= size;
+    }
     return shape;
 }
 
@@ -480,8 +503,12 @@ tryGetEinsumOperation(const ColumnsWithTypeAndName & arguments, const DataTypePt
     {
         /// It is also not a tensor if it is a lambda function.
         const auto shape = tryGetTensorShape(arguments[i].type);
-        if (!shape || shape->element_type != element_type || (!allow_arrays && shape->hasUnknownSizes()))
+        if (!shape || (!allow_arrays && shape->hasUnknownSizes()))
             return nullptr;
+        const bool is_int8 = allow_arrays && shape->element_type == TypeIndex::Int8 && element_type == TypeIndex::Float32;
+        if (!is_int8 && shape->element_type != element_type)
+            return nullptr;
+        operation->options.is_int8.push_back(is_int8);
         for (size_t dim = 0; dim < shape->sizes.size(); ++dim)
         {
             /// Tensor Engine checks that the size is the same in the other tensors.
@@ -496,8 +523,9 @@ tryGetEinsumOperation(const ColumnsWithTypeAndName & arguments, const DataTypePt
         return nullptr;
     if (!isEinsumSupported(operation->spec, operation->sizes))
         return nullptr;
-    if (std::ranges::contains(operation->sizes, EinsumSpec::UNKNOWN_SIZE)
-        && !makeEinsumGraph(operation->spec, operation->sizes, VectorWithMemoryTracking<String>(inputs.size()), "").is_supported)
+    operation->options.broadcast_batch = allow_arrays;
+    if (allow_arrays
+        && !makeEinsumGraph(operation->spec, operation->sizes, VectorWithMemoryTracking<String>(inputs.size()), "", operation->options).is_supported)
         return nullptr;
     return operation;
 }
@@ -809,7 +837,7 @@ private:
     static FunctionPtr getFunction(const DataTypePtr & type)
     {
         const auto shape = tryGetTensorShape(type);
-        if (shape && shape->hasUnknownSizes())
+        if (shape && shape->hasUnknownSizes() && shape->element_type != TypeIndex::Int8)
             return std::make_shared<FunctionSoftmaxOfArrays>();
         return createTensorFunction("softmax", "softmax", 1);
     }

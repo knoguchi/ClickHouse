@@ -52,13 +52,18 @@ struct LoadedLoop
     std::optional<TensorModel> model;
 };
 
+/// Of a captured tensor that can be a shared input.
+TensorLayoutPtr tryGetConstantLayout(const DataTypePtr & type)
+{
+    const auto shape = tryGetTensorShape(type);
+    return shape && !shape->hasUnknownSizes() ? std::make_shared<const TensorLayout>(shape->element_type, shape->sizes) : nullptr;
+}
+
 bool isArrayOfNumbers(const State & state)
 {
     const auto * array = typeid_cast<const DataTypeArray *>(state.type.get());
     return array && WhichDataType(array->getNestedType()).isUInt32();
 }
-
-class ExecutableFunctionTensorLoop;
 
 class FunctionTensorLoop final : public IFunctionBase, public std::enable_shared_from_this<FunctionTensorLoop>
 {
@@ -75,7 +80,7 @@ public:
         for (size_t i = 0; i < num_captured; ++i)
         {
             const auto * constant = arguments[i].column ? typeid_cast<const ColumnConst *>(arguments[i].column.get()) : nullptr;
-            constants.push_back(constant && isTensorType(arguments[i].type) ? constant->getDataColumnPtr() : nullptr);
+            constants.push_back(constant && tryGetConstantLayout(arguments[i].type) ? constant->getDataColumnPtr() : nullptr);
         }
         for (size_t i = 0; i < loop.states.size(); ++i)
             if (loop.states[i].isChanged() && isNeeded(i))
@@ -110,6 +115,14 @@ public:
                 inputs.emplace_back(castColumn({materialize(argument.column), argument.type, argument.name}, element_data_type), element_data_type, argument.name);
             else
                 inputs.emplace_back(materialize(argument.column), argument.type, argument.name);
+        }
+
+        for (size_t i : loop.used_arrays)
+            inputs.emplace_back(getArray(arguments[num_captured + i]), argument_types[num_captured + i], "elements");
+        if (!loop.used_arrays.empty())
+        {
+            const auto type = make_intrusive<DataTypeArray>(make_intrusive<DataTypeUInt32>());
+            inputs.emplace_back(type->createColumn()->cloneResized(num_rows), type, "position");
         }
 
         const ColumnPtr accumulator = materialize(arguments.back().column);
@@ -157,6 +170,8 @@ private:
     {
         return column->convertToFullColumnIfReplicated()->convertToFullColumnIfConst();
     }
+
+    static ColumnPtr getArray(const ColumnWithTypeAndName & argument) { return materialize(argument.column); }
 
     static ColumnPtr addOffset(const IColumn & column, UInt32 offset)
     {
@@ -256,8 +271,9 @@ private:
             text.values.push_back(fmt::format("v{}", i));
             if (constants[i])
             {
-                const auto layout = tryGetTensorLayout(argument_types[i]);
-                text.declarations += fmt::format("(shared v{} {} ({}))", i, element_type_name, fmt::join(layout->shape, " "));
+                const auto layout = tryGetConstantLayout(argument_types[i]);
+                text.declarations += fmt::format(
+                    "(shared v{} {} ({}))", i, layout->element_type == TypeIndex::Int8 ? std::string_view("Int8") : element_type_name, fmt::join(layout->shape, " "));
                 add_tensor(constants[i], 0, layout);
             }
             else
@@ -267,7 +283,19 @@ private:
         for (size_t i = 0; i < num_arrays + 1; ++i)
             text.values.emplace_back();
 
+        /// The number of steps before the current one is the size of the state `position`.
         String states;
+        for (size_t i : loop.used_arrays)
+        {
+            text.declarations += fmt::format("(per_row a{} UInt32)", i);
+            text.bindings += fmt::format("(x{} (slice a{} 0 (size position 0) 1))", i, i);
+        }
+        if (!loop.used_arrays.empty())
+        {
+            text.declarations += "(per_row no_position UInt32)";
+            text.bindings += fmt::format("(next_position (concat position x{} 0))", *loop.used_arrays.begin());
+            states += "(position no_position)";
+        }
         for (size_t i = 0; i < loop.states.size(); ++i)
         {
             const auto & state = loop.states[i];
@@ -291,7 +319,7 @@ private:
             weights.columns.push_back(std::move(indices));
         }
 
-        String next;
+        String next = loop.used_arrays.empty() ? "" : " next_position";
         for (const auto & state : loop.states)
             next += " " + text.values.at(state.next);
         String outputs;

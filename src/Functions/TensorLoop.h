@@ -5,7 +5,7 @@
 #if USE_TENSOR_ENGINE
 
 #include <Functions/TensorGraph.h>
-
+#include <Common/SetWithMemoryTracking.h>
 
 namespace DB
 {
@@ -42,6 +42,9 @@ struct TensorLoop
     };
 
     VectorWithMemoryTracking<State> states;
+    /// The arrays whose elements are used. They are of `UInt32`, and the element of the current step is the value `x`, followed by the number
+    /// of the array.
+    SetWithMemoryTracking<size_t> used_arrays;
     /// The loop ends before a step in which this value is not zero.
     std::optional<size_t> until;
     /// If it is set, the function returns this element of the tuple.

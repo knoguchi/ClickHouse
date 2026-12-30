@@ -28,7 +28,7 @@ struct TensorLayout
     /// Size of one value.
     size_t value_bytes = 0;
 
-    /// Throws if the element type is not supported or the shape is not valid.
+    /// The elements can also be `Int8`, for constant matrices in graphs. Throws if they are of another type or the shape is not valid.
     TensorLayout(TypeIndex element_type_, VectorWithMemoryTracking<UInt64> shape_);
 
     static bool isSupportedElementType(TypeIndex type) { return type == TypeIndex::Float32 || type == TypeIndex::Float64; }

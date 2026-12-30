@@ -22,7 +22,7 @@ TensorLayout::TensorLayout(TypeIndex element_type_, VectorWithMemoryTracking<UIn
     : element_type(element_type_)
     , shape(std::move(shape_))
 {
-    if (!isSupportedElementType(element_type))
+    if (!isSupportedElementType(element_type) && element_type != TypeIndex::Int8)
         throw Exception(
             ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT,
             "A tensor must have elements of type Float32 or Float64. Got: {}",
@@ -32,7 +32,10 @@ TensorLayout::TensorLayout(TypeIndex element_type_, VectorWithMemoryTracking<UIn
         throw Exception(
             ErrorCodes::BAD_ARGUMENTS, "The shape of a tensor must have from 1 to {} dimensions. Got: {}", MAX_RANK, shape.size());
 
-    element_bytes = element_type == TypeIndex::Float32 ? sizeof(Float32) : sizeof(Float64);
+    if (element_type == TypeIndex::Int8)
+        element_bytes = sizeof(Int8);
+    else
+        element_bytes = element_type == TypeIndex::Float32 ? sizeof(Float32) : sizeof(Float64);
 
     for (UInt64 dimension : shape)
     {
@@ -65,6 +68,9 @@ TensorLayoutPtr tryGetTensorLayout(const DataTypePtr & type)
     }
     if (shape.empty())
         return nullptr;
+    if (!TensorLayout::isSupportedElementType(element_type->getTypeId()))
+        throw Exception(
+            ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT, "A tensor must have elements of type Float32 or Float64. Got: {}", element_type->getName());
     return std::make_shared<const TensorLayout>(element_type->getTypeId(), std::move(shape));
 }
 
