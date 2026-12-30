@@ -13,9 +13,13 @@
 #include <DataTypes/DataTypesNumber.h>
 #include <Functions/IFunction.h>
 #include <Functions/TensorArgument.h>
+#include <Functions/TensorEngine.h>
 #include <Functions/TensorModel.h>
+#include <Interpreters/Context.h>
 #include <Interpreters/TensorWeightCache.h>
 #include <Interpreters/castColumn.h>
+#include <Common/CurrentThread.h>
+#include <Common/ServerOwnedMemory.h>
 #include <Common/assert_cast.h>
 #include <Common/typeid_cast.h>
 
@@ -24,7 +28,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <utility>
 
 
 namespace DB
@@ -50,6 +56,10 @@ struct LoadedLoop
 {
     TensorWeights weights;
     std::optional<TensorModel> model;
+    /// Instead of the above, a model that stays in the memory of the GPU for the next queries.
+    std::shared_ptr<const TensorModel> kept_model;
+
+    const TensorModel & getModel() const { return kept_model ? *kept_model : *model; }
 };
 
 /// Of a captured tensor that can be a shared input.
@@ -143,7 +153,7 @@ public:
             const auto & state = loop.states[i];
             output_types.push_back(state.kind == State::Kind::Array ? state.type : make_intrusive<DataTypeArray>(state.type));
         }
-        const auto outputs = runTensorModel(*getModel().model, inputs, 1, output_types, num_rows);
+        const auto outputs = runTensorModel(getModel().getModel(), inputs, 1, output_types, num_rows);
 
         Columns results = initial;
         for (size_t i = 0; i < collected.size(); ++i)
@@ -247,14 +257,93 @@ private:
         return ColumnArray::create(std::move(data), std::move(result_offsets));
     }
 
+    using LoadedLoopPtr = std::shared_ptr<const LoadedLoop>;
+
+    /// On a GPU, the model stays with the largest tensor that a scalar subquery got from the cache, so that the next query does not copy
+    /// the tensors to the GPU again. All other constants must be such tensors as well or small. `weights` are those of this query.
+    static LoadedLoopPtr load(const String & graph, TensorWeights weights)
+    {
+        const auto create = [&]
+        {
+            auto result = std::make_unique<LoadedLoop>();
+            result->weights = std::move(weights);
+            result->model.emplace(function_name, graph, result->weights);
+            return result;
+        };
+
+        /// On the CPU, a model has rearranged copies of the weights, which the size of the cache does not include.
+        const auto query_context = CurrentThread::tryGetQueryContext();
+        const auto cache = TensorEngine::uses_gpu && query_context ? query_context->getTensorWeightCache() : nullptr;
+        if (!cache)
+            return create();
+
+        static constexpr size_t max_copied_bytes = 65536;
+        TensorWeightsPtr owner;
+        size_t owner_bytes = 0;
+        /// The model holds the cached columns, so that no other column can have the address of one of them.
+        String key = graph;
+        VectorWithMemoryTracking<bool> is_cached;
+        for (size_t i = 0; i < weights.weights.size(); ++i)
+        {
+            const auto & weight = weights.weights[i];
+            auto scalar = cache->tryGetScalar(*weights.columns[i]);
+            is_cached.push_back(scalar != nullptr);
+            if (scalar)
+            {
+                key.append(reinterpret_cast<const char *>(&weight.data), sizeof(weight.data));
+                if (weight.byte_len > owner_bytes)
+                {
+                    owner = std::move(scalar);
+                    owner_bytes = weight.byte_len;
+                }
+            }
+            else if (weight.byte_len <= max_copied_bytes)
+                key.append(weight.data, weight.byte_len);
+            else
+                return create();
+        }
+        if (!owner)
+            return create();
+
+        /// The memory belongs to the server, like the tensors in the cache.
+        ServerOwnedMemoryScope model_not_charged_to_the_query;
+        auto & last = *owner->last_model;
+        /// Released after the lock.
+        std::shared_ptr<const TensorModel> previous;
+        const std::lock_guard lock(last.mutex);
+        if (!last.model || last.graph != key)
+        {
+            auto result = makeServerOwned<LoadedLoop>();
+            result->weights.weights = weights.weights;
+            for (size_t i = 0; i < weights.weights.size(); ++i)
+            {
+                auto & weight = result->weights.weights[i];
+                if (is_cached[i])
+                {
+                    result->weights.columns.push_back(weights.columns[i]);
+                    continue;
+                }
+                auto copy = ColumnUInt8::create();
+                copy->getData().insert(weight.data, weight.data + weight.byte_len);
+                weight.data = copy->getRawData().data();
+                result->weights.columns.push_back(std::move(copy));
+            }
+            result->model.emplace(function_name, graph, result->weights);
+            previous = std::exchange(last.model, std::shared_ptr<const TensorModel>(result, &*result->model));
+            last.graph = key;
+        }
+        auto result = std::make_shared<LoadedLoop>();
+        result->kept_model = last.model;
+        return result;
+    }
+
     const LoadedLoop & getModel() const
     {
         const std::lock_guard lock(mutex);
         if (loaded)
             return *loaded;
 
-        auto result = std::make_unique<LoadedLoop>();
-        auto & weights = result->weights;
+        TensorWeights weights;
         const auto add_tensor = [&](const ColumnPtr & column, size_t index, const TensorLayoutPtr & layout)
         {
             const TensorArgument tensors(*column, layout);
@@ -338,8 +427,7 @@ private:
             "(graph {} (loop steps ({}) (let* ({}) (next{}) {} (collect{}))))", text.declarations, states, text.bindings, next, until, outputs);
         LOG_TRACE(getLogger("TensorEngine"), "The graph of arrayFold: {}", graph);
 
-        result->model.emplace(function_name, graph, weights);
-        loaded = std::move(result);
+        loaded = load(graph, std::move(weights));
         return *loaded;
     }
 
@@ -355,7 +443,7 @@ private:
     VectorWithMemoryTracking<size_t> collected;
 
     mutable std::mutex mutex;
-    mutable std::unique_ptr<const LoadedLoop> loaded;
+    mutable std::shared_ptr<const LoadedLoop> loaded;
 };
 
 class ExecutableFunctionTensorLoop final : public IExecutableFunction

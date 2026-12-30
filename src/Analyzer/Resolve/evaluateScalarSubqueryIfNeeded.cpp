@@ -29,6 +29,7 @@
 #include <Interpreters/Context.h>
 #include <Interpreters/InterpreterSelectQueryAnalyzer.h>
 #include <Interpreters/ProcessList.h>
+#include <Interpreters/TensorScalar.h>
 #include <Storages/IStorage.h>
 #include <QueryPipeline/QueryPipelineBuilder.h>
 #include <Common/ProfileEvents.h>
@@ -155,6 +156,16 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
         ? scalar_subquery_to_scalar_value_type_only
         : (can_use_global_scalars ? scalar_subquery_to_scalar_value_global : scalar_subquery_to_scalar_value_local);
 
+    /// The result of a subquery that reads one tensor can be left by another query.
+    std::optional<TensorScalar> tensor_scalar;
+    const auto try_get_tensor = [&]() -> ColumnPtr
+    {
+        if (only_analyze_subquery || !can_use_global_scalars || execute_for_exists)
+            return nullptr;
+        tensor_scalar = TensorScalar::tryCreate(*node_without_alias, context);
+        return tensor_scalar ? tensor_scalar->tryGet(context) : nullptr;
+    };
+
     if (scalars_cache.contains(node_with_hash))
     {
         if (can_use_global_scalars)
@@ -169,6 +180,13 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
         scalar_block = context->getQueryContext()->getScalar(str_hash);
         scalar_subquery_to_scalar_value_global.emplace(node_with_hash, scalar_block);
         ProfileEvents::increment(ProfileEvents::ScalarSubqueriesGlobalCacheHit);
+    }
+    else if (auto tensor = try_get_tensor())
+    {
+        scalar_block.insert({std::move(tensor), tensor_scalar->type, tensor_scalar->name});
+        scalars_cache.emplace(node_with_hash, scalar_block);
+        if (context->hasQueryContext())
+            context->getQueryContext()->addScalar(str_hash, scalar_block);
     }
     else
     {
@@ -417,6 +435,11 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
                     auto block = executor->getHeader().cloneWithColumns(chunk.detachColumns());
                     wrap_with_nullable_or_tuple(block);
                     scalar_block = std::move(block);
+                    if (tensor_scalar)
+                    {
+                        auto & column = scalar_block.getByPosition(0).column;
+                        column = tensor_scalar->add(*column, context);
+                    }
                 }
             }
         }

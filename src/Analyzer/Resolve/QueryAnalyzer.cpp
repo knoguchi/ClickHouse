@@ -4907,7 +4907,10 @@ ProjectionNames QueryAnalyzer::resolveExpressionNode(
         }
     }
 
-    validateTreeSize(node, scope.context->getSettingsRef()[Setting::max_expanded_ast_elements], node_to_tree_size);
+    /// The caller resolves a copy of a lambda, and the nodes of the copy are counted then. To count the original as well would visit
+    /// the body of every nested lambda once for each lambda around it.
+    if (node->getNodeType() != QueryTreeNodeType::LAMBDA)
+        validateTreeSize(node, scope.context->getSettingsRef()[Setting::max_expanded_ast_elements], node_to_tree_size);
 
     /// Lambda can be inside the aggregate function, so we should check parent scopes.
     /// Most likely only the root scope can have an aggregate function, but let's check all just in case.
