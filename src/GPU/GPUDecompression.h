@@ -36,14 +36,13 @@ private:
     };
 
     std::vector<Codec> codecs;
-    /// The blocks of `ALP`, which the device reads, and a number for each, other than 0 if it is corrupted.
-    PinnedBuffer alp_blocks;
-    PinnedBuffer alp_failures;
+    /// For each block that Tensor Engine expands, a number other than 0 if it is corrupted.
+    PinnedBuffer tensor_engine_failures;
 };
 
 /// Expands compressed columns on the device, on one stream: `add` sends the blocks of each column there, and `expand`
-/// expands all of them at once, with a call of nvcomp per codec, and then the blocks of `ALP`, which may be what nvcomp
-/// expanded.
+/// expands all of them at once, with a call of nvcomp per codec, and then one of Tensor Engine for the blocks of `ALP` and
+/// `T64`, which may be what nvcomp expanded.
 class DecompressionBatch
 {
 public:

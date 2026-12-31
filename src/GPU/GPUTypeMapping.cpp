@@ -62,17 +62,25 @@ std::optional<GPUCodec> codecOf(UInt8 method_byte)
     return {};
 }
 
+bool isExpandedByTensorEngine([[maybe_unused]] UInt8 method_byte)
+{
+#if USE_TENSOR_ENGINE
+    return method_byte == static_cast<UInt8>(CompressionMethodByte::ALP) || method_byte == static_cast<UInt8>(CompressionMethodByte::T64);
+#else
+    return false;
+#endif
+}
+
 bool deviceExpands(const ICompressionCodec & codec)
 {
-    constexpr auto alp = static_cast<UInt8>(CompressionMethodByte::ALP);
     if (const auto * multiple = typeid_cast<const CompressionCodecMultiple *>(&codec))
     {
         const auto codecs = multiple->getCodecs();
-        if (codecs.empty() || codecs.size() > 2 || codecs.front()->getMethodByte() != alp)
+        if (codecs.empty() || codecs.size() > 2 || !isExpandedByTensorEngine(codecs.front()->getMethodByte()))
             return false;
         return codecs.size() == 1 || codecOf(codecs.back()->getMethodByte());
     }
-    return codec.getMethodByte() == alp || codecOf(codec.getMethodByte());
+    return isExpandedByTensorEngine(codec.getMethodByte()) || codecOf(codec.getMethodByte());
 }
 
 std::string_view rawValuesOf(const IColumn & column, size_t num_rows, size_t element_size)

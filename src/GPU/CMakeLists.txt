@@ -1,5 +1,4 @@
 add_library (clickhouse_gpu_cudf STATIC
-    AlpKernels.cu
     Cudf.cu
     CudfGroupBy.cu
     CucoGroupBy.cu

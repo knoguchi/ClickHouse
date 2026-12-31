@@ -29,7 +29,11 @@ std::optional<GPUElementType> filterElementTypeOf(const IDataType & type);
 
 std::optional<GPUCodec> codecOf(UInt8 method_byte);
 
-/// Whether the device expands the blocks of `codec`: one of `GPUCodec`, or `ALP`, alone or with one of those after it.
+/// Whether Tensor Engine expands blocks of the method on the device: `ALP` and `T64`, which `enable_adaptive_codec_selection`
+/// chooses for floats and for integers.
+bool isExpandedByTensorEngine(UInt8 method_byte);
+
+/// Whether the device expands the blocks of `codec`: one of `GPUCodec`, or `ALP` or `T64`, alone or with one of those after it.
 bool deviceExpands(const ICompressionCodec & codec);
 
 GPUElementType sumResultTypeFor(GPUElementType element_type);

@@ -27,10 +27,10 @@ public:
     /// Appends a compressed block as it is stored, its header and then its payload, which expands to `decompressed_bytes`,
     /// of which the column takes `kept_bytes` after `skipped_bytes`. Only the first block skips bytes, and no block follows
     /// one cut short. A block of a codec the device does not expand is expanded here, as the read on the CPU does. The device
-    /// expands `ALP`, alone or with a general-purpose codec after it, as `enable_adaptive_codec_selection` chooses for floats.
+    /// expands `ALP` and `T64`, alone or with a general-purpose codec after it, see `isExpandedByTensorEngine`.
     void append(std::string_view block, size_t decompressed_bytes, size_t skipped_bytes, size_t kept_bytes);
 
-    bool empty() const { return chunks.empty() && encoded_floats.empty(); }
+    bool empty() const { return chunks.empty() && encoded_blocks.empty(); }
 
     /// What the blocks expand to, and what the column takes of it.
     size_t expandedBytes() const { return expanded_bytes; }
@@ -50,7 +50,7 @@ private:
     };
 
     /// What one call of nvcomp expands: a block, or a chunk of a `GDeflate` one, to `destination` in what the blocks expand
-    /// to, or in the intermediate memory, if it is a block of `ALP` that is compressed.
+    /// to, or in the intermediate memory, if it is a block for Tensor Engine that is compressed.
     struct Chunk
     {
         GPUCodec codec;
@@ -61,8 +61,8 @@ private:
         bool is_intermediate;
     };
 
-    /// A block of `ALP`, with its header: as it was stored, or at `intermediate` in the intermediate memory.
-    struct EncodedFloats
+    /// A block for Tensor Engine, with its header: as it was stored, or at `intermediate` in the intermediate memory.
+    struct EncodedBlock
     {
         std::optional<Position> stored;
         size_t intermediate;
@@ -84,7 +84,7 @@ private:
     size_t used_segments = 0;
     size_t stored_bytes = 0;
     std::vector<Chunk> chunks;
-    std::vector<EncodedFloats> encoded_floats;
+    std::vector<EncodedBlock> encoded_blocks;
     size_t intermediate_bytes = 0;
     size_t expanded_bytes = 0;
     size_t skipped_bytes = 0;

@@ -42,34 +42,34 @@ constexpr size_t compressed_alignment = 8;
 constexpr size_t min_segment_bytes = 1UL << 20;
 constexpr size_t max_segment_bytes = 16UL << 20;
 
-/// A block of `ALP`, with its header, in `data`: as it is, or compressed by `codec`.
-struct StoredFloats
+/// A block for Tensor Engine, with its header, in `data`: as it is, or compressed by `codec`.
+struct StoredBlock
 {
     std::string_view data;
     std::optional<GPUCodec> codec;
-    /// The bytes of the block of `ALP`.
+    /// The bytes of the block that Tensor Engine expands.
     size_t bytes;
 };
 
-/// The block of `ALP` that `block` is, or that it holds, if the device expands all the codecs of it.
-std::optional<StoredFloats> storedFloatsOf(std::string_view block)
+/// The block for Tensor Engine that `block` is, or that it holds, if the device expands all the codecs of it.
+std::optional<StoredBlock> storedBlockOf(std::string_view block)
 {
-    constexpr auto alp = static_cast<char>(CompressionMethodByte::ALP);
-    if (block.front() == alp)
-        return StoredFloats{.data = block, .codec = {}, .bytes = block.size()};
+    if (isExpandedByTensorEngine(static_cast<UInt8>(block.front())))
+        return StoredBlock{.data = block, .codec = {}, .bytes = block.size()};
     if (block.front() != static_cast<char>(CompressionMethodByte::Multiple))
         return {};
 
     /// The number of codecs, the method byte of each, and a block of the last one.
     const std::string_view payload = block.substr(ICompressionCodec::getHeaderSize());
     const size_t num_codecs = payload.empty() ? 0 : static_cast<UInt8>(payload.front());
-    if (num_codecs == 0 || num_codecs > 2 || payload.size() < 1 + num_codecs + ICompressionCodec::getHeaderSize() || payload[1] != alp)
+    if (num_codecs == 0 || num_codecs > 2 || payload.size() < 1 + num_codecs + ICompressionCodec::getHeaderSize()
+        || !isExpandedByTensorEngine(static_cast<UInt8>(payload[1])))
         return {};
     const std::string_view inner = payload.substr(1 + num_codecs);
     if (inner.front() != payload[num_codecs])
         throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "A block of the codec `Multiple` whose last codec is not of the block in it");
     if (num_codecs == 1)
-        return StoredFloats{.data = inner, .codec = {}, .bytes = inner.size()};
+        return StoredBlock{.data = inner, .codec = {}, .bytes = inner.size()};
 
     const auto codec = codecOf(static_cast<UInt8>(inner.front()));
     if (!codec)
@@ -78,8 +78,8 @@ std::optional<StoredFloats> storedFloatsOf(std::string_view block)
     const size_t bytes = unalignedLoadLittleEndian<UInt32>(inner.data() + sizeof(UInt8) + sizeof(UInt32));
     /// As `CompressionCodecMultiple` checks.
     if (bytes >= 1_GiB)
-        throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "Too large size of a block of the codec `ALP`: {}", bytes);
-    return StoredFloats{.data = inner.substr(ICompressionCodec::getHeaderSize()), .codec = codec, .bytes = bytes};
+        throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "Too large size of a block of the codec {:#x} within one of `Multiple`: {}", static_cast<UInt32>(static_cast<UInt8>(payload[1])), bytes);
+    return StoredBlock{.data = inner.substr(ICompressionCodec::getHeaderSize()), .codec = codec, .bytes = bytes};
 }
 
 }
@@ -130,18 +130,18 @@ void CompressedHostColumn::append(std::string_view block, size_t decompressed_by
             throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "A block that is not compressed of {} bytes, not of {}", payload.size(), decompressed_bytes);
         addChunks(GPUCodec::NONE, payload, decompressed_bytes, destination, /*is_intermediate=*/ false);
     }
-    else if (const auto floats = storedFloatsOf(block))
+    else if (const auto stored = storedBlockOf(block))
     {
-        EncodedFloats encoded{.stored = {}, .intermediate = 0, .bytes = floats->bytes, .destination = destination, .decompressed_bytes = decompressed_bytes};
-        if (floats->codec)
+        EncodedBlock encoded{.stored = {}, .intermediate = 0, .bytes = stored->bytes, .destination = destination, .decompressed_bytes = decompressed_bytes};
+        if (stored->codec)
         {
             encoded.intermediate = intermediate_bytes;
-            addChunks(*floats->codec, floats->data, floats->bytes, intermediate_bytes, /*is_intermediate=*/ true);
-            intermediate_bytes = Memory::alignUp(intermediate_bytes + floats->bytes, compressed_alignment);
+            addChunks(*stored->codec, stored->data, stored->bytes, intermediate_bytes, /*is_intermediate=*/ true);
+            intermediate_bytes = Memory::alignUp(intermediate_bytes + stored->bytes, compressed_alignment);
         }
         else
-            encoded.stored = store(floats->data);
-        encoded_floats.push_back(encoded);
+            encoded.stored = store(stored->data);
+        encoded_blocks.push_back(encoded);
     }
     else
     {
@@ -223,7 +223,7 @@ void CompressedHostColumn::clear()
     used_segments = 0;
     stored_bytes = 0;
     chunks.clear();
-    encoded_floats.clear();
+    encoded_blocks.clear();
     intermediate_bytes = 0;
     expanded_bytes = 0;
     skipped_bytes = 0;

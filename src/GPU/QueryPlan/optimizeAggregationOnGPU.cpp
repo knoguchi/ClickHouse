@@ -148,7 +148,7 @@ const ActionsDAG::Node * withoutAliases(const ActionsDAG::Node * node)
 }
 
 /// Whether the device can read a column as the compressed blocks of a codec it expands: those of the part's default codec,
-/// or a codec of the column's own that is one such codec alone, or `ALP`, or `ALP` and then one, which a pipeline such as
+/// or a codec of the column's own that is one such codec alone, or `ALP` or `T64`, or one of these two and then one, which a pipeline such as
 /// `CODEC(Delta, ZSTD)` is not.
 bool deviceExpandsColumnCodec(const ColumnsDescription & columns, const String & name)
 {
