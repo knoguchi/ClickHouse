@@ -38,6 +38,8 @@ data type, the subscripts and `einsum`.
 - **Loops** (`TensorLoop.cpp`): `arrayFold` with a tuple as the accumulator. The states, for example a KV cache, stay on the GPU from step
   to step. `TensorLoopBatches.cpp` computes several steps at once, for example all tokens of a prompt.
 - **Between `WHERE` and `GROUP BY`** (`GPUTensorStep.cpp`): graphs of `Float32` tensors are computed without a copy to the host.
+- **Columns for the GPU** (`GPUDecompression.cpp`): blocks of the codecs `ALP` and `T64` are sent to the GPU as they are in the part, and TE
+  decodes them there. ClickHouse passes the type of the column, and TE checks that the block has values of this width.
 
 The setting `fuse_tensor_functions` controls the first two. The server setting `enable_tensor_engine_gpu` enables the GPU. Without a GPU,
 the graphs run on the CPU.
@@ -97,8 +99,9 @@ A `FixedArray` or an `Array` of `UInt8` or `Int8` is an input of a graph as it i
 
 - Functions that only move elements, such as `image[][][1]`, `arraySlice` and `arrayReverse`, move the integers. The other functions convert
   them with the operator `convert` of TE: `0.299 * image[][][1]` is `slice → reshape → convert → mul`.
-- The type of the graph is the one of the result in ClickHouse. `x / 255` is a `Float64`, so the graph computes `Float64`, which TE does only
-  on the CPU. `toFloat32(x / 255)` or `image::FixedArray(720, 1280, 3, Float32)` makes it a graph of `Float32`, which can run on the GPU.
+- The type of the graph is the one of the result in ClickHouse. `image / 255` is a `Float64`, so the graph computes `Float64`. TE does this
+  on the CPU and with CUDA, but ClickHouse sends only graphs of `Float32` to the GPU between `WHERE` and `GROUP BY`.
+  `image::FixedArray(720, 1280, 3, Float32) / 255` and `arrayMap(x -> toFloat32(x / 255), v)` are graphs of `Float32`.
 - `plus`, `minus`, `multiply` and `negate` of integers are in a graph if the type of the result is larger than those of the arguments, so
   that it does not overflow, and the graph has all its numbers: `(x - 128) / 128` for `UInt8`.
 - If the result is an integer too, for example, `arraySum(x -> x * x, v)` or `arraySort(v)`, the function is computed without a graph,
@@ -223,18 +226,18 @@ The profile event `TensorEngineCalls` is the number of calls of TE.
 ## Measurements
 
 Granite 3.1 1B-A400M, written with functions of arrays only (`arrayFold`, `arrayMap`, `einsum`, ...), with `Int8` weights in a table. RTX 4070 Ti SUPER,
-i7-14700KF, 2026-12-30. The time of the whole query with one generated token, and of each further token.
+i7-14700KF, 2026-12-30. The time of the whole query from `clickhouse-client`, once the weights are in memory, for a prompt of 50 tokens.
 
-| | GPU |
-| --- | --- |
-| Prompt of 1 token | 0.25 s |
-| Prompt of 50 tokens | 0.27 s |
-| Prompt of 256 tokens | 0.35 s |
-| Further token | 5.1 ms |
+| | CPU | GPU |
+| --- | --- | --- |
+| Prompt and the first token | 2.75 s | 0.47 s |
+| Answer of 64 tokens | 6.68 s | 0.80 s |
+| Each further token | 62.5 ms | 5.2 ms |
 
 The 40 tokens that were compared are equal to those of a NumPy implementation.
 
-Most of the 0.25 s is the analysis and the planning of the query, which gives names to values with nested lambdas.
+For a short prompt on the GPU, most of the time before the first token is the analysis and the planning of the query, which gives names to
+values with nested lambdas.
 
 Tensors of `UInt8` on the CPU, 2026-12-30, one thread, tables of the engine `Memory`:
 
@@ -244,8 +247,12 @@ Tensors of `UInt8` on the CPU, 2026-12-30, one thread, tables of the engine `Mem
 | Two channels of them, `Float32` | 101 ms | 31 ms |
 | `arraySum(arrayMap(x -> x / 255, v))`, 100 000 vectors of 1024 | 271 ms | 53 ms |
 
-`sum(arraySum(v::FixedArray(1024, Float32) * 0.5))` with `GROUP BY` of 200 000 vectors in `MergeTree`, 8 threads: 187 ms with separate functions,
-28 ms with a graph on the CPU, and 15 ms on the GPU.
+`sum(arraySum(v * 0.5))` in `Float32` with `GROUP BY` of 200 000 vectors of 1024 in `MergeTree`, 8 threads, 2026-12-30:
+
+| Stored as | Separate functions | Graph, CPU | Graph, GPU |
+| --- | --- | --- | --- |
+| `UInt8` | 214 ms | 32 ms | 20 ms |
+| `Float32` | 61 ms | 33 ms | 16 ms |
 
 ## When a graph is slower
 
@@ -254,8 +261,8 @@ and distances this is so below about 256 elements, so shorter ones are computed 
 Graphs of other functions, such as `arraySum`, can be slower for vectors of about 8 elements, and are not excluded.
 
 A graph of overlapping windows copies the elements several times. A 3 × 3 convolution written as `einsum` of `arraySlidingWindows` over
-8 images of 720 × 1280 takes 12 ms on the GPU instead of 90 ms with a separate `arraySlidingWindows`. On one CPU thread it takes 290 ms,
-and 180 to 290 ms with the separate function.
+8 images of 720 × 1280 takes 12 ms on the GPU instead of 90 ms with a separate `arraySlidingWindows`. On one CPU thread it takes 193 ms,
+and 178 ms with the separate function.
 
 TE stores the result of every operation, so a value that is larger than the cache of the CPU, such as an image, is written to memory once for
 each of them. With blocks of one image, as `MergeTree` reads them, the grayscale in `Float64` takes 145 ms for 40 images, and 131 ms with
@@ -265,4 +272,4 @@ A graph without products of matrices is computed in batches of rows that fit in 
 
 ## Tests
 
-`06502` to `06535` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522`, `06524` and `06533` need a GPU.
+`06502` to `06539` in `tests/queries/0_stateless`. `06503`, `06509`, `06511`, `06520`, `06522`, `06524`, `06533`, `06537` and `06538` need a GPU.

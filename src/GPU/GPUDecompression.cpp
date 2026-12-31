@@ -25,6 +25,7 @@ namespace DB::ErrorCodes
 {
     extern const int CANNOT_DECOMPRESS;
     extern const int GPU_ERROR;
+    extern const int LOGICAL_ERROR;
 }
 
 namespace DB::GPU
@@ -154,7 +155,33 @@ DecompressionBatch::DecompressionBatch(cuda::stream_ref stream)
 
 DecompressionBatch::~DecompressionBatch() = default;
 
-void DecompressionBatch::add(const CompressedHostColumn & column, char * destination)
+#if USE_TENSOR_ENGINE
+namespace
+{
+
+uint32_t tensorEngineTypeOf(GPUElementType element_type)
+{
+    switch (element_type)
+    {
+        case GPUElementType::UInt8: return TE_UINT8;
+        case GPUElementType::UInt16: return TE_UINT16;
+        case GPUElementType::UInt32: return TE_UINT32;
+        case GPUElementType::UInt64: return TE_UINT64;
+        case GPUElementType::Int8: return TE_INT8;
+        case GPUElementType::Int16: return TE_INT16;
+        case GPUElementType::Int32: return TE_INT32;
+        case GPUElementType::Int64: return TE_INT64;
+        case GPUElementType::Float32: return TE_FLOAT32;
+        case GPUElementType::Float64: return TE_FLOAT64;
+        case GPUElementType::String: break;
+    }
+    throw Exception(ErrorCodes::LOGICAL_ERROR, "A block of the codec `ALP` or `T64` in a column of strings");
+}
+
+}
+#endif
+
+void DecompressionBatch::add(const CompressedHostColumn & column, [[maybe_unused]] GPUElementType element_type, char * destination)
 {
     if (column.empty())
         return;
@@ -191,6 +218,7 @@ void DecompressionBatch::add(const CompressedHostColumn & column, char * destina
             .byte_len = block.bytes,
             .output = destination + block.destination,
             .output_len = block.decompressed_bytes,
+            .dtype = tensorEngineTypeOf(element_type),
         });
 #endif
 }

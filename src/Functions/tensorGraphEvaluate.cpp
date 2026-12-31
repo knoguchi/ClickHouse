@@ -93,7 +93,8 @@ TensorModel::TensorModel(std::string_view function_name_, std::string_view graph
         const auto & weight = weights.weights[i];
         const auto & type = declared[i];
         /// The blocks of `Q8_0` are bytes in the query.
-        if (TensorEngine::getElementType(type.dtype) != weight.element_type)
+        const auto stored_type = type.encoding == TE_PLAIN ? TensorEngine::getElementType(type.dtype) : TypeIndex::UInt8;
+        if (stored_type != weight.element_type)
             throw Exception(
                 ErrorCodes::BAD_ARGUMENTS, "The weight {} in function {} has elements of another type than the shared input of the graph",
                 i, function_name);
@@ -103,7 +104,7 @@ TensorModel::TensorModel(std::string_view function_name_, std::string_view graph
                 "The weight {} in function {} has {} bytes, but the shape [{}] of the shared input of the graph needs {}",
                 i, function_name, weight.byte_len, fmt::join(type.shape, type.shape + type.rank, ","), type.byte_len);
         shared.push_back({
-            .descriptor = {.dtype = type.dtype, .rank = type.rank, .shape = type.shape},
+            .descriptor = {.dtype = type.dtype, .encoding = type.encoding, .rank = type.rank, .shape = type.shape},
             .data = weight.data,
             .byte_len = weight.byte_len});
     }
@@ -129,7 +130,12 @@ void dispatchByElementType(TypeIndex element_type, F && f)
         case TypeIndex::Float64: return f(Float64{});
         case TypeIndex::UInt32: return f(UInt32{});
         case TypeIndex::Int8: return f(Int8{});
+        case TypeIndex::Int16: return f(Int16{});
+        case TypeIndex::Int32: return f(Int32{});
+        case TypeIndex::Int64: return f(Int64{});
         case TypeIndex::UInt8: return f(UInt8{});
+        case TypeIndex::UInt16: return f(UInt16{});
+        case TypeIndex::UInt64: return f(UInt64{});
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
     }
 }
@@ -337,7 +343,7 @@ public:
         const size_t last = is_constant ? 1 : end;
         const size_t elements_begin = getElementsBefore(first);
         return {
-            .descriptor = {.dtype = dtype, .rank = static_cast<uint32_t>(shape.size()), .shape = shape.data()},
+            .descriptor = {.dtype = dtype, .encoding = TE_PLAIN, .rank = static_cast<uint32_t>(shape.size()), .shape = shape.data()},
             .data = data + elements_begin * element_bytes,
             .byte_len = (getElementsBefore(last) - elements_begin) * element_bytes,
             .rows = end - begin,
@@ -445,7 +451,7 @@ struct Output
         }
 
         te_batch_output batch{
-            .descriptor = {.dtype = result.dtype, .rank = result.rank, .shape = result.shape},
+            .descriptor = {.dtype = result.dtype, .encoding = TE_PLAIN, .rank = result.rank, .shape = result.shape},
             .data = nullptr,
             .byte_len = result.byte_len,
             .rows = rows};
@@ -712,7 +718,7 @@ public:
                 continue;
 
             const uint32_t dtype = te_model_input_dtype(model->get(), i - num_constant_arguments);
-            if (dtype == TE_Q8_0)
+            if (te_model_input_encoding(model->get(), i - num_constant_arguments) != TE_PLAIN)
                 throw Exception(
                     ErrorCodes::BAD_ARGUMENTS, "The graph in function {} has an input of the type Q8_0, which only shared inputs can have", name);
             const auto & type = input_types.emplace_back(TensorType::of(removeNullable(arguments[i].type)));
@@ -721,7 +727,7 @@ public:
                 throw Exception(
                     ErrorCodes::ILLEGAL_TYPE_OF_ARGUMENT, "Illegal type {} of argument {} of function {}, expected a FixedArray or an Array of {}",
                     arguments[i].type->getName(), i + 1, name, getElementTypeName(expected));
-            descriptors.push_back({.dtype = dtype, .rank = static_cast<uint32_t>(type.shape.size()), .shape = type.shape.data()});
+            descriptors.push_back({.dtype = dtype, .encoding = TE_PLAIN, .rank = static_cast<uint32_t>(type.shape.size()), .shape = type.shape.data()});
         }
 
         VectorWithMemoryTracking<te_model_result> results(te_model_output_count(model->get()));
@@ -732,7 +738,7 @@ public:
         DataTypes output_types;
         for (const auto & result : results)
         {
-            if (result.dtype == TE_Q8_0)
+            if (result.encoding != TE_PLAIN)
                 throw Exception(
                     ErrorCodes::BAD_ARGUMENTS, "The graph in function {} has an output of the type Q8_0, use `dequantize`", name);
             output_types.push_back(
@@ -780,7 +786,7 @@ and on a GPU they stay in its memory. The number of steps can depend on the data
 The table with the weights must have an engine of the `MergeTree` family and the following columns:
 - `position` – an unsigned integer, the number of the shared input: 0, 1, and so on.
 - `tensor` – `Array(T)`, the elements of the weight, row by row. Its shape is the one that the graph declares for the shared input.
-    `T` is `Float32`, `Float64`, `UInt32`, `Int8`, or `UInt8` for the bytes of the blocks of `Q8_0`.
+    `T` is `Float32`, `Float64` or an integer of up to 64 bits. The blocks of `Q8_0` are bytes, `UInt8`.
     If the weights have different types, `Variant(Array(T1), Array(T2), ...)`, which can be created with the setting [`allow_suspicious_variant_types`](/reference/settings/session-settings#allow_suspicious_variant_types).
 
 The weights stay in memory for the next queries, up to the server setting [`tensor_weight_cache_size`](/reference/settings/server-settings/settings#tensor_weight_cache_size).

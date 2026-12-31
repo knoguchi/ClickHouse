@@ -44,9 +44,14 @@ inline uint32_t getDType(TypeIndex element_type)
     {
         case TypeIndex::Float32: return TE_FLOAT32;
         case TypeIndex::Float64: return TE_FLOAT64;
-        case TypeIndex::UInt32: return TE_UINT32;
         case TypeIndex::Int8: return TE_INT8;
+        case TypeIndex::Int16: return TE_INT16;
+        case TypeIndex::Int32: return TE_INT32;
+        case TypeIndex::Int64: return TE_INT64;
         case TypeIndex::UInt8: return TE_UINT8;
+        case TypeIndex::UInt16: return TE_UINT16;
+        case TypeIndex::UInt32: return TE_UINT32;
+        case TypeIndex::UInt64: return TE_UINT64;
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements of a tensor: {}", element_type);
     }
 }
@@ -57,10 +62,14 @@ inline TypeIndex getElementType(uint32_t dtype)
     {
         case TE_FLOAT32: return TypeIndex::Float32;
         case TE_FLOAT64: return TypeIndex::Float64;
-        case TE_UINT32: return TypeIndex::UInt32;
         case TE_INT8: return TypeIndex::Int8;
+        case TE_INT16: return TypeIndex::Int16;
+        case TE_INT32: return TypeIndex::Int32;
+        case TE_INT64: return TypeIndex::Int64;
         case TE_UINT8: return TypeIndex::UInt8;
-        case TE_Q8_0: return TypeIndex::UInt8; /// The bytes of its blocks.
+        case TE_UINT16: return TypeIndex::UInt16;
+        case TE_UINT32: return TypeIndex::UInt32;
+        case TE_UINT64: return TypeIndex::UInt64;
         default: throw Exception(ErrorCodes::LOGICAL_ERROR, "Unexpected type of the elements from Tensor Engine: {}", dtype);
     }
 }
@@ -69,6 +78,7 @@ inline te_descriptor makeDescriptor(const TensorLayout & layout)
 {
     return {
         .dtype = getDType(layout.element_type),
+        .encoding = TE_PLAIN,
         .rank = static_cast<uint32_t>(layout.getRank()),
         .shape = layout.shape.data()};
 }

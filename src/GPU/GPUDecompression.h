@@ -5,6 +5,7 @@
 #if USE_GPU
 
 #include <GPU/GPUMemory.h>
+#include <GPU/GPUTypes.cuh>
 #include <cuda/stream_ref>
 
 #include <memory>
@@ -51,7 +52,7 @@ public:
 
     /// Sends the blocks of `column` to the device, to expand to `destination`: `column.expandedBytes()` bytes of device
     /// memory of the stream. `column` is read by the device until the stream is done with what is queued there now.
-    void add(const CompressedHostColumn & column, char * destination);
+    void add(const CompressedHostColumn & column, GPUElementType element_type, char * destination);
 
     /// Expands what was added, on the stream, and does not wait for it. The statuses are filled once the stream is done.
     DecompressionStatuses expand();

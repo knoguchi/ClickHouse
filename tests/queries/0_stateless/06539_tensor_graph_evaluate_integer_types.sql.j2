@@ -1,0 +1,42 @@
+-- Tags: no-fasttest
+-- no-fasttest: needs Tensor Engine
+
+-- Graphs take and return integers of every width. The expected values are the same expressions of ClickHouse.
+
+SET allow_experimental_fixed_array_type = 1;
+
+DROP TABLE IF EXISTS no_weights;
+DROP TABLE IF EXISTS integers;
+CREATE TABLE no_weights (position UInt32, tensor Array(Float32)) ENGINE = MergeTree ORDER BY position;
+
+CREATE TABLE integers
+(
+    id UInt32,
+    i8 FixedArray(3, Int8), i16 FixedArray(3, Int16), i32 FixedArray(3, Int32), i64 FixedArray(3, Int64),
+    u8 FixedArray(3, UInt8), u16 FixedArray(3, UInt16), u32 FixedArray(3, UInt32), u64 FixedArray(3, UInt64)
+) ENGINE = MergeTree ORDER BY id;
+INSERT INTO integers VALUES
+(1, [-128, 0, 127], [-32768, 0, 32767], [-2147483648, 0, 2147483647], [-9223372036854775808, 0, 9223372036854775807], [0, 1, 255], [0, 1, 65535], [0, 1, 4294967295], [0, 1, 18446744073709551615]),
+(2, [1, -2, 3], [300, -2, 3], [70000, -2, 3], [5000000000, -2, 3], [1, 2, 3], [300, 2, 3], [70000, 2, 3], [5000000000, 2, 3]);
+
+SELECT 'Elements are moved without a change';
+{% for column, type in [('i8', 'Int8'), ('i16', 'Int16'), ('i32', 'Int32'), ('i64', 'Int64'), ('u8', 'UInt8'), ('u16', 'UInt16'), ('u32', 'UInt32'), ('u64', 'UInt64')] -%}
+SELECT id, tensorGraphEvaluate('(graph (per_row x {{ type }}) (output (concat (slice x 0 2 1) (slice x 0 0 2) 0)))', 'no_weights', {{ column }}).1 AS x, toTypeName(x),
+    x::Array({{ type }}) = [{{ column }}[3], {{ column }}[1], {{ column }}[2]]
+FROM integers ORDER BY id;
+{% endfor %}
+SELECT 'Converted to Float64 and calculated with';
+{% for column, type in [('i8', 'Int8'), ('i16', 'Int16'), ('i32', 'Int32'), ('i64', 'Int64'), ('u8', 'UInt8'), ('u16', 'UInt16'), ('u32', 'UInt32'), ('u64', 'UInt64')] -%}
+SELECT id, tensorGraphEvaluate('(graph (per_row x {{ type }}) (output (mul (convert x Float64) 0.5)))', 'no_weights', {{ column }}).1::Array(Float64)
+    = arrayMap(v -> v::Float64 * 0.5, {{ column }}::Array({{ type }}))
+FROM integers ORDER BY id;
+{% endfor %}
+SELECT 'Converted to the closest number of a narrower type';
+SELECT id, tensorGraphEvaluate('(graph (per_row x Int64) (output (convert x Int8) (convert x UInt16) (convert x Int32) (convert x UInt64)))', 'no_weights', i64)
+FROM integers ORDER BY id;
+
+SELECT 'An array of the other sign is another type';
+SELECT tensorGraphEvaluate('(graph (per_row x Int16) (output (convert x Float32)))', 'no_weights', u16) FROM integers; -- { serverError ILLEGAL_TYPE_OF_ARGUMENT }
+
+DROP TABLE integers;
+DROP TABLE no_weights;

@@ -457,7 +457,7 @@ EinsumModel::EinsumModel(
         declarations += fmt::format("({} {} {} ({}))", input.is_shared ? "shared" : "per_row", names[i], type_name, fmt::join(input.shape, " "));
         if (input.is_shared)
             shared.push_back({
-                .descriptor = {.dtype = TensorEngine::getDType(element_type), .rank = static_cast<uint32_t>(input.shape.size()), .shape = input.shape.data()},
+                .descriptor = {.dtype = TensorEngine::getDType(element_type), .encoding = TE_PLAIN, .rank = static_cast<uint32_t>(input.shape.size()), .shape = input.shape.data()},
                 .data = constants[i]->getRawData().data(),
                 .byte_len = input.bytes});
     }
@@ -470,7 +470,7 @@ EinsumModel::EinsumModel(
         diagonal_sizes.push_back(diagonal.positions.size());
         declarations += fmt::format("(shared {} UInt32 ({}))", diagonal.name, diagonal.positions.size());
         shared.push_back({
-            .descriptor = {.dtype = TE_UINT32, .rank = 1, .shape = &diagonal_sizes.back()},
+            .descriptor = {.dtype = TE_UINT32, .encoding = TE_PLAIN, .rank = 1, .shape = &diagonal_sizes.back()},
             .data = diagonal.positions.data(),
             .byte_len = diagonal.positions.size() * sizeof(UInt32)});
     }
@@ -498,7 +498,7 @@ void EinsumModel::execute(const VectorWithMemoryTracking<Operand> & operands, si
         if (input.is_shared)
             continue;
         batches.push_back({
-            .descriptor = {.dtype = TensorEngine::getDType(element_type), .rank = static_cast<uint32_t>(input.shape.size()), .shape = input.shape.data()},
+            .descriptor = {.dtype = TensorEngine::getDType(element_type), .encoding = TE_PLAIN, .rank = static_cast<uint32_t>(input.shape.size()), .shape = input.shape.data()},
             .data = operands[i].data,
             .byte_len = operands[i].is_constant ? input.bytes : rows * input.bytes,
             .rows = rows,
@@ -506,7 +506,7 @@ void EinsumModel::execute(const VectorWithMemoryTracking<Operand> & operands, si
             .cache_key = nullptr});
     }
     const te_batch_output result{
-        .descriptor = {.dtype = TensorEngine::getDType(element_type), .rank = static_cast<uint32_t>(output_shape.size()), .shape = output_shape.data()},
+        .descriptor = {.dtype = TensorEngine::getDType(element_type), .encoding = TE_PLAIN, .rank = static_cast<uint32_t>(output_shape.size()), .shape = output_shape.data()},
         .data = output,
         .byte_len = rows * output_bytes,
         .rows = rows};

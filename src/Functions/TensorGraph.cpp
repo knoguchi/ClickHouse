@@ -325,7 +325,7 @@ public:
                 }
                 index_sizes.push_back(input.indices.size());
                 shared_inputs.push_back({
-                    .descriptor = {.dtype = TE_UINT32, .rank = 1, .shape = &index_sizes.back()},
+                    .descriptor = {.dtype = TE_UINT32, .encoding = TE_PLAIN, .rank = 1, .shape = &index_sizes.back()},
                     .data = input.indices.data(),
                     .byte_len = input.indices.size() * sizeof(UInt32)});
             }
@@ -392,7 +392,7 @@ public:
 
     static te_descriptor makeNumberDescriptor(TypeIndex element_type)
     {
-        return {.dtype = TensorEngine::getDType(element_type), .rank = 0, .shape = nullptr};
+        return {.dtype = TensorEngine::getDType(element_type), .encoding = TE_PLAIN, .rank = 0, .shape = nullptr};
     }
 
     void checkError(int32_t code, const te_error & error) const
