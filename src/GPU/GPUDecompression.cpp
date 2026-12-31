@@ -2,6 +2,7 @@
 
 #if USE_GPU
 
+#include <GPU/AlpKernels.cuh>
 #include <GPU/CompressedHostColumn.h>
 #include <GPU/GPUDevice.h>
 #include <GPU/GPUMemory.h>
@@ -19,6 +20,7 @@
 
 namespace DB::ErrorCodes
 {
+    extern const int CANNOT_DECOMPRESS;
     extern const int GPU_ERROR;
 }
 
@@ -115,11 +117,16 @@ struct DecompressionBatch::State
     /// `codec.results`.
     void launch(const NvcompBatch & batch, DecompressionStatuses::Codec & codec);
 
+    /// Queues the expansion of `alp_blocks`, after that of the chunks they are in.
+    void launchAlp(DecompressionStatuses & statuses);
+
     const cuda::stream_ref stream;
 
-    /// The compressed bytes of each column on the device.
+    /// The compressed bytes of each column on the device, and the blocks of `ALP` that nvcomp expands.
     std::vector<DeviceBuffer> uploaded;
     std::vector<NvcompBatch> batches;
+    std::vector<AlpBlock> alp_blocks;
+    size_t num_alp_vectors = 0;
 
     /// Reused by each codec in the order of the stream.
     DeviceBuffer device_arguments{stream};
@@ -140,21 +147,40 @@ void DecompressionBatch::add(const CompressedHostColumn & column, char * destina
         return;
 
     const cuda::stream_ref stream = state->stream;
-    DeviceBuffer & device_column = state->uploaded.emplace_back(stream);
-    device_column.append(bytesOf(column.bytes));
-    const char * const uploaded = device_column.data();
+    std::vector<const char *> segments;
+    segments.reserve(column.used_segments);
+    for (size_t i = 0; i < column.used_segments; ++i)
+    {
+        DeviceBuffer & segment = state->uploaded.emplace_back(stream);
+        segment.append(bytesOf(column.segments[i]));
+        segments.push_back(segment.data());
+    }
+    char * const intermediate = state->uploaded.emplace_back(stream).grow(column.intermediate_bytes);
 
     /// The chunks expand one after another: nvcomp takes destinations of any alignment, see
     /// `nvcompBatchedZstdDecompressGetRequiredAlignments`.
     for (const auto & chunk : column.chunks)
     {
+        const char * const from = segments[chunk.from.segment] + chunk.from.offset;
+        char * const to = (chunk.is_intermediate ? intermediate : destination) + chunk.destination;
         if (chunk.codec == GPUCodec::NONE)
             checkCuda(
-                cudaMemcpyAsync(destination, uploaded + chunk.offset, chunk.decompressed_bytes, cudaMemcpyDeviceToDevice, stream.get()),
-                "Cannot copy a block the host expanded within the device");
+                cudaMemcpyAsync(to, from, chunk.decompressed_bytes, cudaMemcpyDeviceToDevice, stream.get()),
+                "Cannot copy a block that is not compressed within the device");
         else
-            state->batchOf(chunk.codec).add(uploaded + chunk.offset, chunk.compressed_bytes, destination, chunk.decompressed_bytes);
-        destination += chunk.decompressed_bytes;
+            state->batchOf(chunk.codec).add(from, chunk.compressed_bytes, to, chunk.decompressed_bytes);
+    }
+
+    for (const auto & floats : column.encoded_floats)
+    {
+        state->alp_blocks.push_back({
+            .from = floats.stored ? segments[floats.stored->segment] + floats.stored->offset : intermediate + floats.intermediate,
+            .bytes = floats.bytes,
+            .to = destination + floats.destination,
+            .decompressed_bytes = floats.decompressed_bytes,
+            .first_vector = state->num_alp_vectors,
+        });
+        state->num_alp_vectors += maxAlpVectors(floats.decompressed_bytes);
     }
 }
 
@@ -163,6 +189,8 @@ DecompressionStatuses DecompressionBatch::expand()
     /// The buffers are freed in the order of the stream, after what is queued on it.
     SCOPE_EXIT({
         state->batches.clear();
+        state->alp_blocks.clear();
+        state->num_alp_vectors = 0;
         state->uploaded.clear();
     });
 
@@ -177,6 +205,7 @@ DecompressionStatuses DecompressionBatch::expand()
             statuses.codecs[i].decompressed_bytes = state->batches[i].decompressed_bytes;
             state->launch(state->batches[i], statuses.codecs[i]);
         }
+        state->launchAlp(statuses);
     });
     return statuses;
 }
@@ -243,6 +272,35 @@ void DecompressionBatch::State::launch(const NvcompBatch & batch, DecompressionS
     });
 }
 
+void DecompressionBatch::State::launchAlp(DecompressionStatuses & statuses)
+{
+    if (alp_blocks.empty())
+        return;
+
+    const size_t blocks_bytes = alp_blocks.size() * sizeof(AlpBlock);
+    memcpy(growBy(statuses.alp_blocks, blocks_bytes), alp_blocks.data(), blocks_bytes);
+
+    waitOnFailure(stream, [&]
+    {
+        device_arguments.clear();
+        device_arguments.append(bytesOf(statuses.alp_blocks));
+        const size_t failures_bytes = alp_blocks.size() * sizeof(uint32_t);
+        device_results.clear();
+        char * const failures = device_results.grow(failures_bytes);
+        device_temp.clear();
+        char * const scratch = device_temp.grow(alpScratchBytes(num_alp_vectors));
+
+        expandAlp(
+            reinterpret_cast<const AlpBlock *>(device_arguments.data()),
+            alp_blocks.size(),
+            num_alp_vectors,
+            scratch,
+            reinterpret_cast<uint32_t *>(failures),
+            stream);
+        appendFromDevice(statuses.alp_failures, failures, failures_bytes, stream);
+    });
+}
+
 void DecompressionStatuses::check() const
 {
     for (const Codec & codec : codecs)
@@ -262,6 +320,11 @@ void DecompressionStatuses::check() const
                     ErrorCodes::GPU_ERROR, "Block {} expanded to {} bytes, expected {}", i, actual_bytes[i], codec.decompressed_bytes[i]);
         }
     }
+
+    const auto * const failures = reinterpret_cast<const uint32_t *>(alp_failures.data());
+    for (size_t i = 0; i < alp_failures.size() / sizeof(uint32_t); ++i)
+        if (failures[i] != 0)
+            throw Exception(ErrorCodes::CANNOT_DECOMPRESS, "Block {} of the codec `ALP` is corrupted", i);
 }
 
 }

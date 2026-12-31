@@ -364,6 +364,9 @@ std::optional<CompiledGPUExpression> compile(
     hash.update(dag_hash);
     hash.update(output);
     hash.update(deviceArchitecture());
+    /// The kernel reads the columns as they are stored, and converts them to the types of the expression, which are of its hash.
+    for (const auto & column : device_dag.columns)
+        hash.update(*filterElementTypeOf(*column.type));
     const UInt128 key = hash.get128();
     const std::string name = "clickhouse_gpu_" + getHexUIntLowercase(key);
 

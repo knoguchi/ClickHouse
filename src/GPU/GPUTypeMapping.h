@@ -29,8 +29,8 @@ std::optional<GPUElementType> filterElementTypeOf(const IDataType & type);
 
 std::optional<GPUCodec> codecOf(UInt8 method_byte);
 
-/// The codec the device expands the blocks of `codec` with, of those of `GPUCodec`. Nothing for any other.
-std::optional<GPUCodec> deviceCodecOf(const ICompressionCodec & codec);
+/// Whether the device expands the blocks of `codec`: one of `GPUCodec`, or `ALP`, alone or with one of those after it.
+bool deviceExpands(const ICompressionCodec & codec);
 
 GPUElementType sumResultTypeFor(GPUElementType element_type);
 

@@ -15,7 +15,7 @@ namespace DB::GPU
 
 class CompressedHostColumn;
 
-/// What nvcomp says of the blocks it expanded, in pinned memory of the host, which the device fills once it is done.
+/// What the device says of the blocks it expanded, in pinned memory of the host, which the device fills once it is done.
 class DecompressionStatuses
 {
 public:
@@ -36,10 +36,14 @@ private:
     };
 
     std::vector<Codec> codecs;
+    /// The blocks of `ALP`, which the device reads, and a number for each, other than 0 if it is corrupted.
+    PinnedBuffer alp_blocks;
+    PinnedBuffer alp_failures;
 };
 
 /// Expands compressed columns on the device, on one stream: `add` sends the blocks of each column there, and `expand`
-/// expands all of them at once, with a call of nvcomp per codec.
+/// expands all of them at once, with a call of nvcomp per codec, and then the blocks of `ALP`, which may be what nvcomp
+/// expanded.
 class DecompressionBatch
 {
 public:
