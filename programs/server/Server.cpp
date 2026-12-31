@@ -2464,15 +2464,13 @@ try
 
     if (server_settings[ServerSetting::enable_tensor_engine_gpu])
     {
-#if USE_TENSOR_ENGINE
-#if USE_GPU
+#if USE_TENSOR_ENGINE && USE_GPU
         if (server_settings[ServerSetting::enable_gpu])
             TensorEngine::useGPUStream(global_context->takeGPUStreamForTensorEngine());
         else
-#endif
             TensorEngine::useGPU(0);
 #else
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The server setting `enable_tensor_engine_gpu` is set, but the server is built without Tensor Engine");
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The server setting `enable_tensor_engine_gpu` is set, but the server is built without GPU support or without Tensor Engine");
 #endif
     }
 
