@@ -90,7 +90,7 @@ ExpressionActions::ExpressionActions(
         actions_dag.compileExpressions(settings.min_count_to_compile_expression, lazy_executed_nodes, uncompiled_actions_dag);
 #endif
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     if (settings.fuse_tensor_functions)
         actions_dag.fuseTensorFunctions(settings.fuse_tensor_functions_of_arrays, lazy_executed_nodes, uncompiled_actions_dag);
 #endif

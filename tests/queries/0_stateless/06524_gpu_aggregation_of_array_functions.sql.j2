@@ -1,5 +1,5 @@
 -- Tags: no-fasttest
--- no-fasttest: needs Tensor Engine
+-- no-fasttest: needs the tensor library
 
 -- Functions of arrays between a filter and an aggregation are computed without leaving the GPU.
 -- Every query runs on the GPU and then on the CPU, with the same rounded results in the reference.

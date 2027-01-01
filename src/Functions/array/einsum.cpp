@@ -1074,7 +1074,7 @@ private:
             if (layout.num_output_elements && layout.num_contracted_terms)
             {
                 bool is_calculated = false;
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
                 if constexpr (std::is_floating_point_v<T>)
                     is_calculated = tryExecuteOnTensorEngine<T>(signature, tensors, elements, run, result_data, budget);
 #endif
@@ -1113,7 +1113,7 @@ private:
         }
     }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     /// The models of the last sizes, so that the blocks of a query share them, with the constant tensors they refer to.
     struct CachedModel
     {

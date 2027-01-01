@@ -1,5 +1,5 @@
 -- Tags: no-fasttest
--- no-fasttest: needs Tensor Engine
+-- no-fasttest: needs the tensor library
 
 SET allow_experimental_fixed_array_type = 1;
 

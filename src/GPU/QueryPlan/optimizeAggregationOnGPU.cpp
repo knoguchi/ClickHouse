@@ -601,14 +601,14 @@ bool optimizeAggregationOnGPU(QueryPlan::Node & node, QueryPlan::Nodes & nodes, 
     std::vector<NameAndTypePair> values;
     NameSet value_names;
     std::vector<GPUExpressionStep::Expression> derived;
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     /// The functions of tensors that the arguments take elements of.
     GPUTensorExpressions tensor_expressions;
 #endif
     NameSet tensor_elements;
     const GPU::GPUComputedInput tensor_element = [&]([[maybe_unused]] const ActionsDAG::Node & function) -> std::optional<NameAndTypePair>
     {
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
         if (auto element = tensor_expressions.add(function))
         {
             tensor_elements.insert(element->name);
@@ -717,7 +717,7 @@ bool optimizeAggregationOnGPU(QueryPlan::Node & node, QueryPlan::Nodes & nodes, 
         add((*aggregations)[i].front(), argument, argument_type, aggregate.function->getResultType(), aggregate.column_name);
     }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     for (const auto & tensors : tensor_expressions.getColumns())
     {
         const auto column = read_column_of(tensors.name);
@@ -820,7 +820,7 @@ bool optimizeAggregationOnGPU(QueryPlan::Node & node, QueryPlan::Nodes & nodes, 
             top,
             "PREWHERE on the device");
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     if (!tensor_expressions.empty())
         top = add_node(
             std::make_unique<GPUTensorStep>(top->step->getOutputHeader(), std::move(tensor_expressions)), top, "Functions of tensors on the device");

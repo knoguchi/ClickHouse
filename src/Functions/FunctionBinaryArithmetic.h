@@ -5430,7 +5430,7 @@ public:
     size_t getNumberOfArguments() const override { return 2; }
     bool isVariadic() const override { return false; }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     FunctionOverloadResolverPtr getSpecializationForFixedArray(const ColumnsWithTypeAndName & arguments) const override
     {
         if constexpr (IsOperation<Op>::plus || IsOperation<Op>::multiply)

@@ -64,7 +64,7 @@ std::optional<GPUCodec> codecOf(UInt8 method_byte)
 
 bool isExpandedByTensorEngine([[maybe_unused]] UInt8 method_byte)
 {
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     return method_byte == static_cast<UInt8>(CompressionMethodByte::ALP) || method_byte == static_cast<UInt8>(CompressionMethodByte::T64);
 #else
     return false;

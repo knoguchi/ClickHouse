@@ -2,7 +2,7 @@
 
 #include <Functions/TensorEngine.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Columns/ColumnConst.h>
 #include <Columns/ColumnFixedArray.h>

@@ -1,6 +1,6 @@
 #include <GPU/QueryPlan/GPUTensorStep.h>
 
-#if USE_GPU && USE_TENSOR_ENGINE
+#if USE_GPU && USE_TENSOR_GRAPH
 
 #include <GPU/GPUColumns.h>
 #include <GPU/GPUMemory.h>

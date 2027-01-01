@@ -1,6 +1,6 @@
 #include <Functions/TensorArgument.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Columns/ColumnVector.h>
 #include <DataTypes/DataTypeFixedArray.h>

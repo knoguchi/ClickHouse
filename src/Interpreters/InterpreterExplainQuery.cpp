@@ -1126,7 +1126,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
     /// The queries planned here are only described, which `StorageView::readImpl` needs to know.
     auto explain_context = Context::createCopy(getContext());
     explain_context->setIsExplain(true);
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     if (ast.getKind() != ASTExplainQuery::Analyze)
         explain_context->setExplainedSubqueries(std::make_shared<ExplainedSubqueries>());
 #endif
@@ -1301,7 +1301,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 plan = std::move(interpreter).extractQueryPlan();
             }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
             /// The optimization of a plan can add subqueries.
             const auto for_each_subquery = [&](auto && callback)
             {
@@ -1372,7 +1372,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
                 /// Add extra layers to make plan look more like from postgres.
                 auto plan_map = std::make_unique<JSONBuilder::JSONMap>();
                 plan_map->add("Plan", plan.explainPlan(settings.query_plan_options));
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
                 auto subquery_array = std::make_unique<JSONBuilder::JSONArray>();
                 for_each_subquery([&](const auto & subquery)
                 {
@@ -1390,7 +1390,7 @@ QueryPipeline InterpreterExplainQuery::executeImpl()
             {
                 const size_t max_description_length = query_context->getSettingsRef()[Setting::query_plan_max_step_description_length];
                 plan.explainPlan(buf, settings.query_plan_options, 0, max_description_length);
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
                 for_each_subquery([&](const auto & subquery)
                 {
                     buf << "\nScalar subquery" << (subquery.name.empty() ? "" : " ") << subquery.name << " (not executed by EXPLAIN)\n";

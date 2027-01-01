@@ -438,8 +438,8 @@ static void explainStep(const IQueryPlanStep & step, JSONBuilder::JSONMap & map,
     if (options.actions)
     {
         step.describeActions(map);
-#if USE_TENSOR_ENGINE
-        if (const auto calls = getTensorEngineCalls(step); !calls.empty())
+#if USE_TENSOR_GRAPH
+        if (const auto calls = getTensorGraphCalls(step); !calls.empty())
         {
             auto array = std::make_unique<JSONBuilder::JSONArray>();
             for (const auto & call : calls)
@@ -449,7 +449,7 @@ static void explainStep(const IQueryPlanStep & step, JSONBuilder::JSONMap & map,
                 call_map->add("Operators", call.operators);
                 array->add(std::move(call_map));
             }
-            map.add("Tensor Engine", std::move(array));
+            map.add("Tensor Graphs", std::move(array));
         }
 #endif
     }
@@ -704,8 +704,8 @@ void explainStepDetails(
     if (options.actions)
     {
         step.describeActions(settings);
-#if USE_TENSOR_ENGINE
-        for (const auto & call : getTensorEngineCalls(step))
+#if USE_TENSOR_GRAPH
+        for (const auto & call : getTensorGraphCalls(step))
         {
             /// The names can have large constants.
             constexpr size_t max_name_length = 200;
@@ -717,7 +717,7 @@ void explainStepDetails(
                     maskExplainText(name);
                 name = name.substr(0, UTF8::computeBytesBeforeWidth(reinterpret_cast<const UInt8 *>(name.data()), name.size(), 0, max_name_length)) + "...";
             }
-            settings.out << prefix << "Tensor Engine: " << name << '\n';
+            settings.out << prefix << "Tensor graph: " << name << '\n';
             settings.out << prefix << "  " << call.operators << '\n';
         }
 #endif
@@ -866,8 +866,8 @@ void QueryPlan::explainPlan(
 
         while (options.actions && settings.compact && node->step->getName() == "Expression" && !node->children.empty())
         {
-#if USE_TENSOR_ENGINE
-            if (!getTensorEngineCalls(*node->step).empty())
+#if USE_TENSOR_GRAPH
+            if (!getTensorGraphCalls(*node->step).empty())
                 break;
 #endif
             node = node->children[0];

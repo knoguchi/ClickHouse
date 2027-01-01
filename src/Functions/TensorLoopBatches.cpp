@@ -1,6 +1,6 @@
 #include <Functions/TensorLoopBatches.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Functions/TensorLayout.h>
 #include <Common/UnorderedMapWithMemoryTracking.h>

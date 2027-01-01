@@ -1,5 +1,5 @@
 -- Tags: no-fasttest
--- no-fasttest: needs Tensor Engine
+-- no-fasttest: needs the tensor library
 
 DROP TABLE IF EXISTS tensors;
 CREATE TABLE tensors (i Int32, f Float32, a FixedArray(512, Float32), b FixedArray(512, Float32), m FixedArray(3, 512, Float32), d FixedArray(512, Float64), s FixedArray(4, Float32), w FixedArray(2, 3, Float32)) ENGINE = Memory SETTINGS allow_experimental_fixed_array_type = 1;

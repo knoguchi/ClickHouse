@@ -1,6 +1,6 @@
-option (ENABLE_TENSOR_ENGINE "Enable Tensor Engine, which computes the functions of tensors" ${ENABLE_LIBRARIES})
-if (NOT ENABLE_TENSOR_ENGINE)
-    message(STATUS "Not using Tensor Engine")
+option (ENABLE_TENSOR_GRAPH "Enable tensor-engine, the library that computes graphs of tensors" ${ENABLE_LIBRARIES})
+if (NOT ENABLE_TENSOR_GRAPH)
+    message(STATUS "Not using tensor-engine")
     return()
 endif()
 

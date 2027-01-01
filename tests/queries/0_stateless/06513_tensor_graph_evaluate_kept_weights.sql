@@ -1,5 +1,5 @@
 -- Tags: no-fasttest
--- no-fasttest: needs Tensor Engine
+-- no-fasttest: needs the tensor library
 
 -- On a GPU, the weights stay in its memory for the next query. That must not mix up graphs or versions of the weights.
 
@@ -15,8 +15,8 @@ SELECT tensorGraphEvaluate('(graph (per_row x Float32) (shared w Float32 (2 2)) 
 SELECT 'Kept on the GPU, if there is one';
 SELECT value >= 16
     OR (SELECT value != '1' FROM system.build_options WHERE name = 'USE_GPU')
-    OR (SELECT value = '0' FROM system.server_settings WHERE name = 'enable_tensor_engine_gpu')
-FROM system.metrics WHERE metric = 'TensorEngineGPUWeightBytes';
+    OR (SELECT value = '0' FROM system.server_settings WHERE name = 'enable_tensor_gpu')
+FROM system.metrics WHERE metric = 'TensorGraphGPUWeightBytes';
 
 SELECT 'Another graph, also in the same query';
 SELECT tensorGraphEvaluate('(graph (per_row x Float32) (shared w Float32 (2 2)) (output (exp (mul (matmul x w) 0))))', 'weights', [number, 1]::FixedArray(2, Float32)).1 FROM numbers(2);

@@ -1,6 +1,6 @@
 #include <Functions/EinsumModel.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Columns/IColumn.h>
 #include <Functions/TensorEngine.h>

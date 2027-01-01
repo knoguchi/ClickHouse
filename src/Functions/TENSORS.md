@@ -41,7 +41,7 @@ data type, the subscripts and `einsum`.
 - **Columns for the GPU** (`GPUDecompression.cpp`): blocks of the codecs `ALP` and `T64` are sent to the GPU as they are in the part, and TE
   decodes them there. ClickHouse passes the type of the column, and TE checks that the block has values of this width.
 
-The setting `fuse_tensor_functions` controls the first two. The server setting `enable_tensor_engine_gpu` enables the GPU. Without a GPU,
+The setting `fuse_tensor_functions` controls the first two. The server setting `enable_tensor_gpu` enables the GPU. Without a GPU,
 the graphs run on the CPU.
 
 A loop also accepts these functions, only in the given forms:
@@ -203,7 +203,7 @@ EXPLAIN SELECT L2Norm(arraySlice(a * 2, 1, 256)) FROM tensors
 
 ```text
 Expression ((Project names + (Projection + Change column names to column identifiers)))
-│  Tensor Engine: L2Norm(arraySlice(multiply(a, 2_UInt8), 1_UInt8, 256_UInt16))
+│  Tensor graph: L2Norm(arraySlice(multiply(a, 2_UInt8), 1_UInt8, 256_UInt16))
 │    mul → slice → mul → reshape → reduce_sum → reshape → sqrt
 └──ReadFromMergeTree (tensors)
 ```
@@ -221,7 +221,7 @@ gives only types and shapes, and `te_model_check_on_device` only whether the GPU
 the plan of a graph for given shapes and a number of rows, without running it: the operators after its optimizations, the device of each one,
 the transfers, the memory, and later the node of a cluster. `EXPLAIN` would show it in the node that calls TE.
 
-The profile event `TensorEngineCalls` is the number of calls of TE.
+The profile event `TensorGraphCalls` is the number of calls of TE.
 
 ## Measurements
 

@@ -311,7 +311,7 @@ namespace ServerSetting
     extern const ServerSettingsBool enable_azure_sdk_logging;
     extern const ServerSettingsBool enable_silk_runtime;
     extern const ServerSettingsBool enable_gpu;
-    extern const ServerSettingsBool enable_tensor_engine_gpu;
+    extern const ServerSettingsBool enable_tensor_gpu;
     extern const ServerSettingsUInt64 global_profiler_cpu_time_period_ns;
     extern const ServerSettingsUInt64 global_profiler_real_time_period_ns;
     extern const ServerSettingsUInt64 http_connections_soft_limit;
@@ -2457,20 +2457,20 @@ try
 #endif
     }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     /// Before the global context shuts down its GPU, Tensor Engine must not use a stream or memory of the device.
     SCOPE_EXIT({ TensorEngine::releaseGPU(); });
 #endif
 
-    if (server_settings[ServerSetting::enable_tensor_engine_gpu])
+    if (server_settings[ServerSetting::enable_tensor_gpu])
     {
-#if USE_TENSOR_ENGINE && USE_GPU
+#if USE_TENSOR_GRAPH && USE_GPU
         if (server_settings[ServerSetting::enable_gpu])
             TensorEngine::useGPUStream(global_context->takeGPUStreamForTensorEngine());
         else
             TensorEngine::useGPU(0);
 #else
-        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The server setting `enable_tensor_engine_gpu` is set, but the server is built without GPU support or without Tensor Engine");
+        throw Exception(ErrorCodes::SUPPORT_IS_DISABLED, "The server setting `enable_tensor_gpu` is set, but the server is built without GPU support or without the tensor library");
 #endif
     }
 

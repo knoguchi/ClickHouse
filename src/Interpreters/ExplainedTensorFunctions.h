@@ -2,7 +2,7 @@
 
 #include "config.h"
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Core/ColumnsWithTypeAndName.h>
 #include <Interpreters/Context_fwd.h>
@@ -62,8 +62,8 @@ struct TensorEngineCall
 };
 
 /// The calls for one block, after `fuseTensorFunctions` if the setting is enabled. Also those in lambda functions.
-VectorWithMemoryTracking<TensorEngineCall> getTensorEngineCalls(const ActionsDAG & actions_dag);
-VectorWithMemoryTracking<TensorEngineCall> getTensorEngineCalls(const IQueryPlanStep & step);
+VectorWithMemoryTracking<TensorEngineCall> getTensorGraphCalls(const ActionsDAG & actions_dag);
+VectorWithMemoryTracking<TensorEngineCall> getTensorGraphCalls(const IQueryPlanStep & step);
 
 }
 

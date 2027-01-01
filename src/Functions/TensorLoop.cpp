@@ -1,6 +1,6 @@
 #include <Functions/TensorLoop.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>
@@ -589,7 +589,7 @@ private:
         const String until = graph_loop.until ? fmt::format("(until {})", text.values.at(*graph_loop.until)) : "";
         const String graph = fmt::format(
             "(graph {} (loop steps ({}) (let* ({}) (next{}) {} (collect{}))))", text.declarations, states, text.bindings, next, until, outputs);
-        LOG_TRACE(getLogger("TensorEngine"), "The graph of arrayFold: {}", graph);
+        LOG_TRACE(getLogger("TensorGraph"), "The graph of arrayFold: {}", graph);
 
         loaded = load(graph, std::move(weights));
         return *loaded;

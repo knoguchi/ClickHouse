@@ -2,7 +2,7 @@
 
 #include "config.h"
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Functions/TensorGraph.h>
 #include <Functions/TensorLoop.h>

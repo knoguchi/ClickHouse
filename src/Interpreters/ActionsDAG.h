@@ -446,7 +446,7 @@ public:
     static bool isCompiledAlwaysFalse(const Node & node, const std::function<bool(const Node *)> & is_always_false);
 #endif
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     /// Replaces nested functions of tensors by one function that computes them as a graph. `with_arrays` includes the columns of `Array`,
     /// whose sizes are only known for each block.
     void fuseTensorFunctions(

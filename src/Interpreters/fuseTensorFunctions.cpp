@@ -1,6 +1,6 @@
 #include "config.h"
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>

@@ -143,7 +143,7 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
         early_short_circuit_type_inference_failed = true;
     }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     const bool is_only_described
         = !only_analyze_subquery && !execute_for_exists && context->getExplainedSubqueries() && callsTensorEngine(*node);
 #else
@@ -320,7 +320,7 @@ void QueryAnalyzer::evaluateScalarSubqueryIfNeeded(QueryTreeNodePtr & node, Iden
 
             wrap_with_nullable_or_tuple(scalar_block);
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
             if (is_only_described)
             {
                 auto plan_context = interpreter->getContext();

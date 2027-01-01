@@ -582,7 +582,7 @@ SetPtr FutureSetFromSubquery::buildOrderedSetInplace(const ContextPtr & context)
     if (hasCorrelatedExpressions(source->getRootNode()))
         return nullptr;
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     /// The index is then not used in what `EXPLAIN` shows.
     if (context->getExplainedSubqueries() && (callsTensorEngine(*source) || (query_tree && callsTensorEngine(*query_tree))))
         return nullptr;

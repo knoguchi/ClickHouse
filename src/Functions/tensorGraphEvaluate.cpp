@@ -1,6 +1,6 @@
 #include <Functions/TensorEngine.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Columns/ColumnArray.h>
 #include <Columns/ColumnConst.h>
@@ -777,10 +777,10 @@ REGISTER_FUNCTION(TensorGraphEvaluate)
     FunctionDocumentation::Description description = R"(
 Computes a graph of tensor operations, for example, a machine learning model, in every row.
 
-The graph is an S-expression in the text format of Tensor Engine, which is described in its [guide](https://github.com/knoguchi/tensor-engine/blob/e69f298/tensor-engine-ir/docs/graph-language.md).
+The graph is an S-expression in the text format of the tensor library, which is described in its [guide](https://github.com/knoguchi/tensor-engine/blob/e69f298/tensor-engine-ir/docs/graph-language.md).
 Its shared inputs, the weights, are read from a table. The other inputs are the arguments of the function.
 
-A graph can have a loop, for example, to generate text token by token. The values that go from step to step stay in Tensor Engine,
+A graph can have a loop, for example, to generate text token by token. The values that go from step to step stay in the tensor library,
 and on a GPU they stay in its memory. The number of steps can depend on the data, so every row is computed on its own.
 
 The table with the weights must have an engine of the `MergeTree` family and the following columns:

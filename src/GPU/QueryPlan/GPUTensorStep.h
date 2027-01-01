@@ -2,7 +2,7 @@
 
 #include "config.h"
 
-#if USE_GPU && USE_TENSOR_ENGINE
+#if USE_GPU && USE_TENSOR_GRAPH
 
 #include <Columns/IColumn.h>
 #include <Core/NamesAndTypes.h>

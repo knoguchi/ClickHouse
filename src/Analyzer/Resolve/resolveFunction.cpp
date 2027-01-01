@@ -136,7 +136,7 @@ void checkFunctionNodeHasEmptyNullsAction(FunctionNode const & node)
   * `STRING_AGG(DISTINCT x, sep) FILTER (WHERE cond)` is parsed as `STRING_AGGDistinctIf(x, sep, cond)`.
   * Only combinators that keep the separator as the second argument are matched, `-If` appends the condition and `-ArgMin`/`-ArgMax` the key.
   */
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 /// All arguments of a higher-order function except for the lambda function.
 bool areFloat32Tensors(const DataTypes & argument_types, size_t lambda_argument_index)
@@ -2466,7 +2466,7 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
                     && !UserDefinedExecutableFunctionFactory::has(name, scope.context);
             };
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
             const bool is_only_described = scope.context->getExplainedSubqueries() && callsTensorEngine(*new_exists_argument);
 #else
             const bool is_only_described = false;
@@ -3835,7 +3835,7 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
                 lambda_to_resolve_typed.getExpression() = lambda_list_node_result->getNodes().front();
             }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
             /// The numbers of a tensor keep their type, like in arithmetic with a tensor and a number: `arrayMap(x -> x * 2, tensor)`
             /// has the type of `tensor * 2`, although the product of `Float32` and an integer is `Float64`.
             if (function->getName() == "arrayMap"
@@ -3963,7 +3963,7 @@ ProjectionNames QueryAnalyzer::resolveFunction(QueryTreeNodePtr & node, Identifi
         else
             function_base = function->build(argument_columns);
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
         if (scope.context->getExplainedSubqueries())
             function_base = describeOnly(std::move(function_base), argument_columns);
 #endif

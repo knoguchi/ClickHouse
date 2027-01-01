@@ -1,6 +1,6 @@
 #include <Interpreters/ExplainedTensorFunctions.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 
 #include <Analyzer/FunctionNode.h>
 #include <Analyzer/IQueryTreeNode.h>
@@ -223,7 +223,7 @@ bool callsTensorEngine(const QueryPlan & plan)
     {
         const auto * node = stack.back();
         stack.pop_back();
-        if (!getTensorEngineCalls(*node->step).empty())
+        if (!getTensorGraphCalls(*node->step).empty())
             return true;
         for (const auto * child : node->children)
             stack.push_back(child);
@@ -231,7 +231,7 @@ bool callsTensorEngine(const QueryPlan & plan)
     return false;
 }
 
-VectorWithMemoryTracking<TensorEngineCall> getTensorEngineCalls(const ActionsDAG & actions_dag)
+VectorWithMemoryTracking<TensorEngineCall> getTensorGraphCalls(const ActionsDAG & actions_dag)
 {
     const auto context = CurrentThread::tryGetQueryContext();
     VectorWithMemoryTracking<TensorEngineCall> calls;
@@ -241,20 +241,20 @@ VectorWithMemoryTracking<TensorEngineCall> getTensorEngineCalls(const ActionsDAG
     return calls;
 }
 
-VectorWithMemoryTracking<TensorEngineCall> getTensorEngineCalls(const IQueryPlanStep & step)
+VectorWithMemoryTracking<TensorEngineCall> getTensorGraphCalls(const IQueryPlanStep & step)
 {
     if (const auto * expression = typeid_cast<const ExpressionStep *>(&step))
-        return getTensorEngineCalls(expression->getExpression());
+        return getTensorGraphCalls(expression->getExpression());
     if (const auto * filter = typeid_cast<const FilterStep *>(&step))
-        return getTensorEngineCalls(filter->getExpression());
+        return getTensorGraphCalls(filter->getExpression());
 
     VectorWithMemoryTracking<TensorEngineCall> calls;
     if (const auto * source = dynamic_cast<const SourceStepWithFilterBase *>(&step))
     {
         if (const auto row_level_filter = source->getRowLevelFilter())
-            calls = getTensorEngineCalls(row_level_filter->actions);
+            calls = getTensorGraphCalls(row_level_filter->actions);
         if (const auto prewhere_info = source->getPrewhereInfo())
-            std::ranges::move(getTensorEngineCalls(prewhere_info->prewhere_actions), std::back_inserter(calls));
+            std::ranges::move(getTensorGraphCalls(prewhere_info->prewhere_actions), std::back_inserter(calls));
     }
     return calls;
 }

@@ -13,7 +13,7 @@
 #include <nvcomp/lz4.h>
 #include <nvcomp/zstd.h>
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 #    include <tensor_engine.h>
 #endif
 
@@ -127,7 +127,7 @@ struct DecompressionBatch::State
     void clear()
     {
         batches.clear();
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
         encoded_blocks.clear();
 #endif
         uploaded.clear();
@@ -138,7 +138,7 @@ struct DecompressionBatch::State
     /// The compressed bytes of each column on the device, and the blocks for Tensor Engine that nvcomp expands.
     std::vector<DeviceBuffer> uploaded;
     std::vector<NvcompBatch> batches;
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     std::vector<te_encoded_block> encoded_blocks;
 #endif
 
@@ -155,7 +155,7 @@ DecompressionBatch::DecompressionBatch(cuda::stream_ref stream)
 
 DecompressionBatch::~DecompressionBatch() = default;
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
 namespace
 {
 
@@ -211,7 +211,7 @@ void DecompressionBatch::add(const CompressedHostColumn & column, [[maybe_unused
             state->batchOf(chunk.codec).add(from, chunk.compressed_bytes, to, chunk.decompressed_bytes);
     }
 
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     for (const auto & block : column.encoded_blocks)
         state->encoded_blocks.push_back({
             .data = block.stored ? segments[block.stored->segment] + block.stored->offset : intermediate + block.intermediate,
@@ -308,7 +308,7 @@ void DecompressionBatch::State::launch(const NvcompBatch & batch, DecompressionS
 
 void DecompressionBatch::State::launchTensorEngine([[maybe_unused]] DecompressionStatuses & statuses)
 {
-#if USE_TENSOR_ENGINE
+#if USE_TENSOR_GRAPH
     if (encoded_blocks.empty())
         return;
 
@@ -334,7 +334,7 @@ void DecompressionBatch::State::launchTensorEngine([[maybe_unused]] Decompressio
                 stream.get(),
                 &error)
             != TE_OK)
-            throw Exception(ErrorCodes::GPU_ERROR, "Tensor Engine cannot expand blocks: {}", error.message);
+            throw Exception(ErrorCodes::GPU_ERROR, "The tensor library cannot expand blocks: {}", error.message);
         appendFromDevice(statuses.tensor_engine_failures, failures, failures_bytes, stream);
     });
 #endif
