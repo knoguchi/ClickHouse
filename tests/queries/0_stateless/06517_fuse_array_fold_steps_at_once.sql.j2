@@ -78,7 +78,7 @@ FROM
 LEFT JOIN
 (
     SELECT query_id AS id, max(message) AS graph FROM system.text_log
-    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND logger_name = 'TensorEngine' AND message LIKE 'The graph of arrayFold%' GROUP BY id
+    WHERE event_date >= yesterday() AND event_time >= now() - INTERVAL 10 MINUTE AND logger_name = 'TensorGraph' AND message LIKE 'The graph of arrayFold%' GROUP BY id
 ) AS graphs USING (id)
 ORDER BY ALL;
 
